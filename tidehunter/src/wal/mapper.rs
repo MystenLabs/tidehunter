@@ -447,6 +447,13 @@ impl WalMaps {
         self.maps.contains_key(&map_id)
     }
 
+    /// Marks every map below `map_id` non-writeable, as finalization does.
+    pub fn mark_readonly_below(&mut self, map_id: MapId) {
+        for (_, map) in self.maps.range_mut(..map_id) {
+            map.writeable = false;
+        }
+    }
+
     pub fn map(
         &mut self,
         file: &File,

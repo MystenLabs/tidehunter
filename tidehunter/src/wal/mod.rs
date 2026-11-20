@@ -822,7 +822,7 @@ impl WalIterator {
     /// observed `last_processed` into `last_processed`, so the caller can
     /// hand that handle to readers built before the writer exists.
     pub fn into_writer_with_last_processed(
-        self,
+        mut self,
         position_override: Option<u64>,
         last_processed: SharedLastProcessed,
     ) -> WalWriter {
@@ -831,7 +831,8 @@ impl WalIterator {
             "into_writer called on a scan-mode WalIterator — construct via wal_iterator_for_writer"
         );
         let position = position_override.unwrap_or(self.position);
-        if let Some(map) = self.maps.get(self.wal.layout.locate(position).0) {
+        let (writer_map, offset_in_map) = self.wal.layout.locate(position);
+        if let Some(map) = self.maps.get(writer_map) {
             assert!(
                 map.writeable,
                 "writer start position {position} falls in a read-only premapped fragment"
@@ -839,6 +840,24 @@ impl WalIterator {
         }
 
         self.clear_fragment_from_position(position);
+
+        // Replay maps every fragment it reads as writeable, but the writer
+        // never writes below its start, so nothing finalizes the fragments
+        // below the writer's. Left writeable, they would keep their files
+        // out of GC until evicted, and a prefix GC would delete the files
+        // above them, leaving a hole in the WAL. Mark them read-only, as
+        // finalization does. The exception is the fragment right below a
+        // writer that starts at the first byte of its fragment: the tracker
+        // finalizes that one on the first write, which also syncs it and
+        // tops up the mapper's lookahead.
+        let keep_writeable_from = if offset_in_map == 0 {
+            writer_map.prev_map()
+        } else {
+            Some(writer_map)
+        };
+        if let Some(map_id) = keep_writeable_from {
+            self.maps.mark_readonly_below(map_id);
+        }
 
         let syncer = WalSyncer::start(self.wal.metrics.clone(), self.wal.layout.label.clone());
         self.wal.maps.store(Arc::new(self.maps));
@@ -1715,6 +1734,70 @@ mod tests {
             .unwrap()
             .into_wal_position();
         assert_eq!(&[9u8; 100][..], wal.read(pos).unwrap().1.unwrap().as_ref());
+    }
+
+    /// The fragments replay maps below the writer's start are never written,
+    /// so they must not hold their files back from GC: a prefix GC deletes
+    /// every file below the watermark instead of skipping the replayed files
+    /// and deleting the finalized ones above them.
+    #[test]
+    fn test_gc_after_replay_deletes_whole_prefix() {
+        let start = gc_after_replay_deletes_whole_prefix(256, 5 * 1024 + 300);
+        assert!(
+            start > 5 * 1024 && start < 6 * 1024,
+            "writer starts at {start}"
+        );
+    }
+
+    /// As above with the writer starting on the first byte of fragment 6:
+    /// fragment 5 is finalized by the writer's first write.
+    #[test]
+    fn test_gc_after_replay_deletes_whole_prefix_at_fragment_boundary() {
+        // Frames of 256 bytes with their header: four per fragment.
+        let start =
+            gc_after_replay_deletes_whole_prefix(256 - CrcFrame::CRC_HEADER_LENGTH, 6 * 1024);
+        assert_eq!(start, 6 * 1024);
+    }
+
+    /// Returns the position the writer started at after replay.
+    fn gc_after_replay_deletes_whole_prefix(payload_len: usize, first_run_end: u64) -> u64 {
+        let dir = tempdir::TempDir::new("test-gc-after-replay").unwrap();
+        // 2 fragments per file; the map window spans 4 files.
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 8,
+            direct_io: false,
+            wal_file_size: 2048,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let data = vec![7u8; payload_len];
+        let end = {
+            let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+            let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
+            while writer.position() < first_run_end {
+                writer.write(&PreparedWalWrite::new(&data)).unwrap();
+            }
+            writer.position()
+        };
+
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let mut iterator = wal.wal_iterator_for_writer(0).unwrap();
+        while iterator.next().is_ok() {}
+        // Replay mapped fragments 0-5 (and 6, empty, at the boundary).
+        let writer = iterator.into_writer(None);
+        let start = writer.position();
+        assert_eq!(start, end);
+        // Into fragment 8 (file 4): fragments 5-7 are finalized, the
+        // replayed fragments 3 and 4 (files 1 and 2) are still mapped.
+        while writer.position() < 8 * 1024 + 300 {
+            writer.write(&PreparedWalWrite::new(&data)).unwrap();
+        }
+        writer.wal_tracker_barrier();
+        writer.gc(4 * 2048).unwrap();
+        let ids: Vec<u64> = wal.file_ids().iter().map(|id| id.0).collect();
+        assert_eq!(ids, vec![4, 5]);
+        start
     }
 
     #[track_caller]

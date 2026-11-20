@@ -5232,6 +5232,10 @@ fn test_read_racing_relocation_gc_finds_the_copy() {
         );
     });
     assert_ne!(looked_up_position(&db, key), original);
+    // A position whose file was deleted before the count was loaded is a
+    // stale entry: a read of it does not look the key up again.
+    let mut deletions = db.value_wal_deletions();
+    assert!(!db.should_look_up_again(&mut deletions, original));
     db.wait_for_background_threads_to_finish();
 }
 
@@ -5281,78 +5285,12 @@ fn test_read_racing_side_wal_reclamation_finds_the_copy() {
     db.wait_for_background_threads_to_finish();
 }
 
-// Garbage collection skips a main-WAL file that a writeable map still covers
-// (after a reopen, the fragments replay mapped stay writeable), so it can
-// delete files above one it keeps. A read whose record was in such a deleted
-// file still looks the key up again and finds the copy.
-#[test]
-fn test_read_racing_relocation_gc_above_a_kept_file_finds_the_copy() {
-    let dir = tempdir::TempDir::new("test_read_racing_gc_above_kept_file").unwrap();
-    let config = relocation_test_config(false);
-    let frag = config.frag_size;
-    let wal_file_size = config.wal_file_size;
-    let mut next = 10_000u64;
-    {
-        let db = Db::open(
-            dir.path(),
-            plain_key_shape(),
-            config.clone(),
-            Metrics::new(),
-        )
-        .unwrap();
-        let ks = db.ks("k");
-        while db.wal_writer.position() < frag + frag / 2 {
-            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
-                .unwrap();
-            next += 1;
-        }
-        db.wait_for_background_threads_to_finish();
-    }
-    let db = Db::open(
-        dir.path(),
-        plain_key_shape(),
-        config.clone(),
-        Metrics::new(),
-    )
-    .unwrap();
-    let ks = db.ks("k");
-    while db.wal_writer.position() < wal_file_size + frag / 4 {
-        db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
-            .unwrap();
-        next += 1;
-    }
-    let key = 7u64;
-    db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
-        .unwrap();
-    while db.wal_writer.position() < 2 * wal_file_size + frag / 4 {
-        db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
-            .unwrap();
-        next += 1;
-    }
-    db.force_rebuild_control_region().unwrap();
-    let original = looked_up_position(&db, key);
-    let layout = config.wal_layout(WalKind::Replay);
-    let original_file = layout.locate_file(original.offset());
-    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
-        relocate_written_so_far(&db, 0);
-        let files = db.wal.file_ids();
-        assert!(
-            files.contains(&crate::wal::position::WalFileId::new_for_test(0))
-                && !files.contains(&original_file),
-            "the run must delete {original_file:?} and keep file 0: {files:?}"
-        );
-    });
-    assert_ne!(looked_up_position(&db, key), original);
-    // A position whose file was deleted before the count was loaded is a
-    // stale entry: a read of it does not look the key up again.
-    let mut deletions = db.value_wal_deletions();
-    assert!(!db.should_look_up_again(&mut deletions, original));
-    db.wait_for_background_threads_to_finish();
-}
-
 // The side WALs are empty when a state snapshot is taken, so a restore
 // removes what they hold since: files, the holes reclamation left and the
 // durable watermark, none of which the saved control region knows about.
+// The passes that fill them reclaim main-WAL file 0, which the restore
+// needs; the test puts it back afterwards, as a crash leaves a file whose
+// unlink had not reached the disk.
 #[test]
 fn test_state_snapshot_restore_clears_side_wals() {
     let dir = tempdir::TempDir::new("test_state_snapshot_restore_side_wals").unwrap();
@@ -5381,9 +5319,8 @@ fn test_state_snapshot_restore_clears_side_wals() {
         }
         db.wait_for_background_threads_to_finish();
     }
+    let saved_file0 = std::fs::read(&main_file0).unwrap();
     {
-        // After the reopen, garbage collection keeps main-WAL file 0, so the
-        // restore is not refused for its absence.
         let db = Db::open(
             dir.path(),
             promoting_key_shape(),
@@ -5406,9 +5343,10 @@ fn test_state_snapshot_restore_clears_side_wals() {
         db.wait_for_background_threads_to_finish();
     }
     assert!(
-        main_file0.exists(),
-        "main-WAL file 0 must survive the passes"
+        !main_file0.exists(),
+        "the passes must reclaim main-WAL file 0"
     );
+    std::fs::write(&main_file0, saved_file0).unwrap();
     let db = Db::restore_state_snapshot(
         snapshot.path().to_path_buf(),
         dir.path().to_path_buf(),
@@ -5561,5 +5499,106 @@ fn test_index_based_pass_keeps_the_newer_value_over_a_promoted_one() {
             Some(newer.into()),
             "after a second reopen (promote = {promote})"
         );
+    }
+}
+
+/// After a restart, the fragments replay mapped must not hold their files back
+/// from relocation's GC. A WAL-based pass deletes every file below its target,
+/// and a pass after the next restart still finds a target: with a file left
+/// below a hole, its cut-off scan would stop at the hole and relocate nothing.
+#[test]
+fn test_wal_relocation_after_restart_reclaims_whole_prefix() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempdir::TempDir::new("test_wal_relocation_after_restart").unwrap();
+    // 2 MiB files: the 16-fragment map window spans 8 files.
+    let mut config = Config::small();
+    config.wal_file_size = 2 * config.frag_size;
+    let file_size = config.wal_file_size;
+    let config = Arc::new(config);
+    // The current round's record in `stop` sets the pass's cut-off.
+    let stop_round = Arc::new(AtomicU64::new(0));
+    let stop_filter = {
+        let stop_round = stop_round.clone();
+        move |key: &[u8], _: &[u8]| {
+            if u64::from_be_bytes(key.try_into().unwrap()) == stop_round.load(Ordering::Relaxed) {
+                Decision::StopRelocation
+            } else {
+                Decision::Remove
+            }
+        }
+    };
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    ksb.add_key_space_config(
+        "stop",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(stop_filter),
+    );
+    let key_shape = ksb.build();
+    const KEYS: u64 = 20;
+    let value = |i: u64| -> Vec<u8> { vec![(i % 251) as u8; 12 * 1024] };
+    let mut written = 0u64;
+    let write = |db: &Db, written: &mut u64, count: u64| {
+        let ks = db.ks("k");
+        for _ in 0..count {
+            db.insert(
+                ks,
+                (*written % KEYS).to_be_bytes().to_vec(),
+                value(*written),
+            )
+            .unwrap();
+            *written += 1;
+        }
+    };
+    let relocate = |db: &Db, metrics: &Metrics, stop: u64| -> u64 {
+        stop_round.store(stop, Ordering::Relaxed);
+        db.insert(db.ks("stop"), stop.to_be_bytes().to_vec(), vec![0])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.start_blocking_relocation();
+        metrics.relocation_target_position.get() as u64
+    };
+
+    // About 3 files, no control region stored: the next open replays them all.
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        write(&db, &mut written, 500);
+        db.wait_for_background_threads_to_finish();
+    }
+    let mut target = 0;
+    for round in 0..2u64 {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        write(&db, &mut written, 400);
+        let new_target = relocate(&db, &metrics, round);
+        assert!(
+            new_target >= target + 2 * file_size,
+            "round {round}: target {new_target}, previous {target}"
+        );
+        target = new_target;
+        assert_eq!(db.wal.min_wal_position(), target, "round {round}");
+        let ks = db.ks("k");
+        for i in written - KEYS..written {
+            assert_eq!(
+                db.get(ks, &(i % KEYS).to_be_bytes()).unwrap(),
+                Some(value(i).into())
+            );
+        }
+        db.wait_for_background_threads_to_finish();
     }
 }
