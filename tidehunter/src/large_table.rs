@@ -3391,6 +3391,10 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a control-region rebuild right after it waited for the
     /// relocation flushes in flight, before its pass 1.
     pub fp_rebuild_after_relocation_wait: crate::failpoints::FailPoint,
+    /// Hit by side-WAL reclamation after it copied the live records out of
+    /// the files it reclaims, before it stores the control region that
+    /// lists them as reclaimed.
+    pub fp_side_wal_reclaim_before_store: crate::failpoints::FailPoint,
 }
 
 #[cfg(not(test))]
@@ -3413,6 +3417,8 @@ impl LargeTableFailPoints {
     pub fn fp_relocation_flush_before_completion(&self) {}
 
     pub fn fp_rebuild_after_relocation_wait(&self) {}
+
+    pub fn fp_side_wal_reclaim_before_store(&self) {}
 }
 
 #[cfg(test)]
@@ -3454,6 +3460,10 @@ impl LargeTableFailPoints {
 
     pub fn fp_rebuild_after_relocation_wait(&self) {
         self.0.read().fp_rebuild_after_relocation_wait.fp();
+    }
+
+    pub fn fp_side_wal_reclaim_before_store(&self) {
+        self.0.read().fp_side_wal_reclaim_before_store.fp();
     }
 }
 
