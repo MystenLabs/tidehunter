@@ -27,7 +27,7 @@ use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
 use lru::LruCache;
 use minibytes::Bytes;
-use parking_lot::{MutexGuard, RwLock};
+use parking_lot::{MutexGuard, RwLock, RwLockReadGuard};
 use rand::rngs::ThreadRng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,10 @@ pub struct LargeTable {
     /// [`report_entries_state`]. Used to zero out stale combinations that no
     /// longer have any entries, without resetting the entire gauge vec.
     reported_entry_state_keys: parking_lot::Mutex<HashSet<(String, &'static str)>>,
+    /// Held shared by a relocation flush from its start to its completion,
+    /// while blobs it already wrote are not yet referenced by the cell's
+    /// levels; see [`Self::wait_for_relocation_flushes`].
+    relocation_flushes: RwLock<()>,
 }
 
 pub struct LargeTableEntry {
@@ -388,6 +392,7 @@ impl LargeTable {
             metrics,
             fp: Default::default(),
             reported_entry_state_keys: parking_lot::Mutex::new(HashSet::new()),
+            relocation_flushes: RwLock::new(()),
         }
     }
 
@@ -962,22 +967,50 @@ impl LargeTable {
         context: &KsContext,
         cell: &CellId,
     ) -> MutexGuard<'_, Row> {
+        self.lock_cell_waiting_for_flush_with(context, cell, || ())
+            .1
+    }
+
+    /// Like `lock_cell_waiting_for_flush`, but also holds `relocation_flushes`
+    /// shared, taken before the row lock: a rebuild waiting for the write
+    /// lock blocks new readers, and a relocation flush in flight re-locks its
+    /// row to complete while it holds its read lock. Neither is held while it
+    /// waits for a pending flush, so a control-region rebuild never waits on
+    /// that wait.
+    fn lock_cell_for_relocation_flush(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+    ) -> (RwLockReadGuard<'_, ()>, MutexGuard<'_, Row>) {
+        self.lock_cell_waiting_for_flush_with(context, cell, || self.relocation_flushes.read())
+    }
+
+    /// Takes `before_lock()` and then the cell's row lock, until the cell has
+    /// no pending flush; both are released before each wait.
+    fn lock_cell_waiting_for_flush_with<G>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        before_lock: impl Fn() -> G,
+    ) -> (G, MutexGuard<'_, Row>) {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
         loop {
+            let guard = before_lock();
             let mut row = ks_table.lock(mutex, &context.large_table_contention);
 
             if let Some(entry) = row.try_entry_mut(cell)
                 && entry.pending_last_processed.is_some()
             {
-                // Async flush is in progress, wait for it to complete
+                // A flush is in progress, wait for it to complete
                 drop(row);
+                drop(guard);
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
-            return row;
+            return (guard, row);
         }
     }
 
@@ -1054,8 +1087,26 @@ impl LargeTable {
         Ok(Some(CellAsOfView { top, below_l0 }))
     }
 
-    /// Returns the blob positions the flush removed from the cell's levels
-    /// so the caller can retire them (empty if the cell does not exist).
+    /// Flushes a cell for relocation and returns once the cell's levels
+    /// reference the result. Returns the blob positions the flush removed
+    /// from the cell's levels so the caller can retire them (empty if the
+    /// cell does not exist).
+    ///
+    /// On an unloading-enabled cell the row lock is held only to start the
+    /// flush and to apply its result. The flush itself (loading the cell's
+    /// levels, re-pointing or cutting entries, writing the new blobs) runs
+    /// on the calling thread between the two, as on a flusher thread, so it
+    /// does not stall writes to the cell or to the other cells of its row.
+    /// It costs I/O in the size of the cell (or of the shards it touches),
+    /// not of the relocated batch. The cell is marked with a pending flush
+    /// meanwhile, which keeps every other flush and load off it, and writes
+    /// that land meanwhile stay in the overlay and are reconciled at
+    /// completion exactly like writes that race an async flush.
+    ///
+    /// An unloading-disabled cell is still flushed under the row lock: its
+    /// completion rebuilds the loaded table from the new blob
+    /// (`rebase_on_as_of`) instead of reconciling against the flushed
+    /// snapshot, and has not been made safe for writes that race the flush.
     pub fn sync_flush_for_relocation<L: Loader>(
         &self,
         context: &KsContext,
@@ -1063,7 +1114,11 @@ impl LargeTable {
         loader: &L,
         relocation: RelocationFlush,
     ) -> Result<LevelPositions, L::Error> {
-        let mut row = self.lock_cell_waiting_for_flush(context, cell_id);
+        // `in_flight` is held from before the flush starts, so a
+        // control-region rebuild either waits for the flush or reads the
+        // index writer's position before it, below every blob the flush
+        // writes.
+        let (in_flight, mut row) = self.lock_cell_for_relocation_flush(context, cell_id);
 
         let entry = match row.try_entry_mut(cell_id) {
             Some(entry) => entry,
@@ -1072,9 +1127,49 @@ impl LargeTable {
 
         entry.promote_pending();
 
-        let before = entry.level_positions();
-        entry.sync_flush(loader, relocation)?;
-        Ok(entry.dropped_positions(before))
+        if context.ks_config.unloading_disabled() {
+            // Flushed and applied under the row lock: no rebuild needs to
+            // wait for it.
+            drop(in_flight);
+            let before = entry.level_positions();
+            entry.sync_flush(loader, relocation)?;
+            return Ok(entry.dropped_positions(before));
+        }
+
+        let flush_clean = !matches!(relocation, RelocationFlush::None);
+        let Some(flush_kind) = entry.start_relocation_flush(loader, flush_clean) else {
+            return Ok(LevelPositions::new());
+        };
+        drop(row);
+
+        let pending = PendingRelocationFlush {
+            table: self,
+            context,
+            cell_id,
+            marker_taken: false,
+            _in_flight: in_flight,
+        };
+        let flushed = IndexFlusherThread::handle_command(
+            loader,
+            &IndexFlushCommand::new(context.id(), cell_id.clone(), flush_kind),
+            context,
+            relocation,
+        );
+        let Some((original_index, new_levels)) = flushed else {
+            // Nothing to write; dropping `pending` clears the marker.
+            return Ok(LevelPositions::new());
+        };
+        self.fp.fp_relocation_flush_before_completion();
+        Ok(pending.complete(original_index, new_levels))
+    }
+
+    /// Returns once every relocation flush in flight at the call has
+    /// completed or aborted. Such a flush writes its blobs before the cell's
+    /// levels reference them, so until then a snapshot walk sees nothing
+    /// live in their index file. A flush that starts after the call writes
+    /// its blobs above the index writer's position at the call.
+    pub(crate) fn wait_for_relocation_flushes(&self) {
+        drop(self.relocation_flushes.write());
     }
 
     fn ks_rows(&self, ks: &KeySpaceDesc) -> &ShardedMutex<Row> {
@@ -1137,8 +1232,14 @@ impl LargeTable {
                 entry.promote_pending();
                 // For clean entries, advance last_processed to the current WAL position so
                 // that replay_from in the snapshot reflects the actual WAL frontier rather
-                // than the stale position from when the entry was last written.
-                if !entry.state.is_dirty() && !entry.state.is_empty() {
+                // than the stale position from when the entry was last written. Not while
+                // a flush is pending: its completion sets last_processed to the frontier
+                // the flush captured, below this one, and the next snapshot's replay_from
+                // would go backwards.
+                if !entry.state.is_dirty()
+                    && !entry.state.is_empty()
+                    && entry.pending_last_processed.is_none()
+                {
                     entry.last_processed = loader_last_processed;
                 }
                 // `entry.levels()` is the full on-disk level list for this
@@ -1632,6 +1733,25 @@ impl LargeTable {
         self.with_promoted_entry(context, cell, f)
     }
 
+    /// Test-only: marks `cell` with a pending flush, or clears the mark, as
+    /// a flush in flight on another thread would.
+    #[cfg(test)]
+    pub(crate) fn set_pending_flush_for_test(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        pending: bool,
+    ) {
+        self.with_promoted_entry(context, cell, |entry| {
+            assert_eq!(
+                entry.pending_last_processed.is_some(),
+                !pending,
+                "the cell's pending mark must change"
+            );
+            entry.pending_last_processed = pending.then_some(entry.last_processed);
+        })
+    }
+
     /// Locks the row containing `cell`, calls `promote_pending` on the entry,
     /// then hands it to `f`. Shared by flusher-completion callbacks.
     fn with_promoted_entry<R>(
@@ -1780,6 +1900,58 @@ impl Row {
 /// retires them from the index blob cache; nothing references them any
 /// more and positions are never reused within a `Db` instance.
 pub(crate) type LevelPositions = SmallVec<[WalPosition; INLINE_LEVELS]>;
+
+/// A relocation flush that `LargeTable::sync_flush_for_relocation` started
+/// on a cell and runs outside the row lock. `complete` applies its result;
+/// dropping it without completing (nothing to write, or a panic in the
+/// flush) clears the cell's pending-flush marker and leaves the cell as it
+/// was, so later flushes and waits on the cell do not wedge. Holds
+/// `LargeTable::relocation_flushes` shared until then.
+struct PendingRelocationFlush<'a> {
+    table: &'a LargeTable,
+    context: &'a KsContext,
+    cell_id: &'a CellId,
+    /// Set by the completion once it has taken the cell's pending marker.
+    marker_taken: bool,
+    _in_flight: RwLockReadGuard<'a, ()>,
+}
+
+impl PendingRelocationFlush<'_> {
+    fn complete(
+        mut self,
+        original_index: Arc<IndexTable>,
+        new_levels: IndexLevels,
+    ) -> LevelPositions {
+        let marker_taken = &mut self.marker_taken;
+        self.table
+            .with_promoted_entry(self.context, self.cell_id, |entry| {
+                let before = entry.level_positions();
+                entry.complete_relocation_flush(original_index, new_levels, marker_taken);
+                entry.dropped_positions(before)
+            })
+    }
+}
+
+impl Drop for PendingRelocationFlush<'_> {
+    /// Clears the marker unless the completion took it, without promoting
+    /// the cell's pending writes, so that nothing here can panic while the
+    /// flush or its completion is unwinding. A marker the cell carries after
+    /// a completion took this flush's belongs to another flush, set once the
+    /// unwinding completion released the row lock.
+    fn drop(&mut self) {
+        if self.marker_taken {
+            return;
+        }
+        let mutex = self.context.ks_config.mutex_for_cell(self.cell_id);
+        let mut row = self
+            .table
+            .ks_rows(&self.context.ks_config)
+            .lock(mutex, &self.context.large_table_contention);
+        if let Some(entry) = row.try_entry_mut(self.cell_id) {
+            entry.abort_relocation_flush();
+        }
+    }
+}
 
 pub trait Loader {
     type Error: std::fmt::Debug;
@@ -2679,8 +2851,6 @@ impl LargeTableEntry {
         original_index: Arc<IndexTable>,
         new_levels: IndexLevels,
     ) {
-        // For unmerge, we always use the actual last_processed value (not u64::MAX)
-        // to ensure we only remove entries that were actually committed
         match self.state {
             LargeTableEntryState::DirtyUnloaded => {}
             LargeTableEntryState::DirtyLoaded => {}
@@ -2688,17 +2858,115 @@ impl LargeTableEntry {
             LargeTableEntryState::Unloaded => panic!("update_merged_index in Unloaded state"),
             LargeTableEntryState::Loaded => panic!("update_merged_index in Loaded state"),
         }
-        // Now that flush is complete, commit pending_last_processed.
-        let pending_last_processed = self.commit_pending_last_processed();
+        let last_processed = self.commit_pending_last_processed();
+        self.apply_flush_completion(last_processed, original_index, new_levels);
+    }
+
+    /// Starts a relocation flush that runs outside the row lock (see
+    /// `LargeTable::sync_flush_for_relocation`): captures the frontier, marks
+    /// the flush pending and returns what to flush. A clean cell is flushed
+    /// too when `flush_clean` is set (a relocation must rewrite it); an
+    /// empty cell has nothing to flush. Returns `None` when there is nothing
+    /// to flush, leaving the cell untouched.
+    fn start_relocation_flush<L: Loader>(
+        &mut self,
+        loader: &L,
+        flush_clean: bool,
+    ) -> Option<FlushKind> {
+        assert!(
+            self.pending_last_processed.is_none(),
+            "relocation flush started while a flush is in progress"
+        );
+        let last_processed = loader.last_processed_wal_position();
+        // Important: promote pending should be called after last_processed_wal_position read from loader
+        // See also comments in unload_if_ks_enabled.
+        self.promote_pending();
+        let flush_kind = match self.flush_kind(HashSet::new()) {
+            Some(kind) => kind,
+            None => {
+                // A clean cell: an unloaded one has an empty overlay and its
+                // L0 on disk, which the flush loads; a loaded one holds its L0
+                // in `data`.
+                let loaded = match self.state {
+                    LargeTableEntryState::Empty => return None,
+                    _ if !flush_clean => return None,
+                    LargeTableEntryState::Unloaded => false,
+                    LargeTableEntryState::Loaded => true,
+                    LargeTableEntryState::DirtyUnloaded | LargeTableEntryState::DirtyLoaded => {
+                        unreachable!("flush_kind returns a flush for a dirty cell")
+                    }
+                };
+                FlushKind::Flush {
+                    dirty: self.data.clone_shared(),
+                    current_levels: self.levels.clone(),
+                    loaded,
+                    relocate_positions: HashSet::new(),
+                }
+            }
+        };
+        self.pending_last_processed = Some(last_processed);
+        Some(flush_kind)
+    }
+
+    /// Applies a relocation flush started by `start_relocation_flush`. The
+    /// cell may have been written since, and may still be clean if it was
+    /// clean at the start: unlike `update_flushed_index`, any state other
+    /// than `Empty` is valid here. Sets `*marker_taken` as soon as it has
+    /// taken the cell's pending marker.
+    fn complete_relocation_flush(
+        &mut self,
+        original_index: Arc<IndexTable>,
+        new_levels: IndexLevels,
+        marker_taken: &mut bool,
+    ) {
+        assert!(
+            !self.is_empty(),
+            "relocation flush completed on an empty cell"
+        );
+        let last_processed = self.commit_pending_last_processed();
+        *marker_taken = true;
+        self.apply_flush_completion(last_processed, original_index, new_levels);
+    }
+
+    /// Clears the marker of a relocation flush started by
+    /// `start_relocation_flush` that the cell has not taken back: one that
+    /// wrote nothing, or whose flush panicked, or whose completion panicked
+    /// before it took the marker. The cell keeps its levels and every write
+    /// in its overlay. Runs while unwinding, so it asserts nothing.
+    fn abort_relocation_flush(&mut self) {
+        let _: Option<LastProcessed> = self.pending_last_processed.take();
+    }
+
+    /// Applies a flush that ran while the cell was marked with a pending
+    /// flush. With no write since the flush started, the overlay is the one
+    /// the flush wrote and is cleared as a sync flush would; otherwise the
+    /// flushed entries are removed from it and the writes since stay.
+    /// `last_processed` is the frontier the flush captured, just taken from
+    /// the cell's pending marker.
+    fn apply_flush_completion(
+        &mut self,
+        last_processed: LastProcessed,
+        original_index: Arc<IndexTable>,
+        new_levels: IndexLevels,
+    ) {
         if self.data.same_shared(&original_index) {
-            self.clear_after_flush(new_levels, pending_last_processed, true);
+            self.clear_after_flush(new_levels, last_processed, true);
         } else {
+            // For unmerge, the captured frontier (not u64::MAX) ensures only
+            // entries that were actually committed are removed.
             self.data
                 .make_mut()
-                .unmerge_flushed(&original_index, pending_last_processed);
+                .unmerge_flushed(&original_index, last_processed);
             self.report_loaded_keys_count();
             self.levels = new_levels;
-            self.state = LargeTableEntryState::DirtyUnloaded;
+            // A swap that left nothing unflushed (e.g. `promote_flat_job`
+            // writing back a promoted copy of the flushed overlay) leaves the
+            // cell clean, as `clear_after_flush` would.
+            self.state = if self.data.is_empty() {
+                LargeTableEntryState::Unloaded
+            } else {
+                LargeTableEntryState::DirtyUnloaded
+            };
             self.context
                 .metrics
                 .flush_update
@@ -3046,6 +3314,12 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a WAL-based relocation run after each stripe has stored its
     /// control region and reclaimed the WAL below its end.
     pub fp_relocation_after_stripe: crate::failpoints::FailPoint,
+    /// Hit by a relocation flush between the flush work, which runs outside
+    /// the row lock, and its completion.
+    pub fp_relocation_flush_before_completion: crate::failpoints::FailPoint,
+    /// Hit by a control-region rebuild right after it waited for the
+    /// relocation flushes in flight, before its pass 1.
+    pub fp_rebuild_after_relocation_wait: crate::failpoints::FailPoint,
 }
 
 #[cfg(not(test))]
@@ -3064,6 +3338,10 @@ impl LargeTableFailPoints {
     pub fn fp_drop_cells_before_lock(&self) {}
 
     pub fn fp_relocation_after_stripe(&self) {}
+
+    pub fn fp_relocation_flush_before_completion(&self) {}
+
+    pub fn fp_rebuild_after_relocation_wait(&self) {}
 }
 
 #[cfg(test)]
@@ -3097,6 +3375,14 @@ impl LargeTableFailPoints {
 
     pub fn fp_relocation_after_stripe(&self) {
         self.0.read().fp_relocation_after_stripe.fp();
+    }
+
+    pub fn fp_relocation_flush_before_completion(&self) {
+        self.0.read().fp_relocation_flush_before_completion.fp();
+    }
+
+    pub fn fp_rebuild_after_relocation_wait(&self) {
+        self.0.read().fp_rebuild_after_relocation_wait.fp();
     }
 }
 

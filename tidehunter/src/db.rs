@@ -1374,6 +1374,13 @@ impl Db {
         // pass-1 flushes (and pass-2 force-relocations) are excluded from the
         // relocation candidate set built from the accumulator.
         let pre_snapshot_index_pos = self.index_writer.position();
+        // The sparse GC below reclaims index files with no live position in
+        // the snapshot. A relocation flush in flight may have written blobs
+        // below `pre_snapshot_index_pos` that its cell does not reference yet;
+        // wait for it, so they are live in pass 1's accumulator and in the
+        // snapshot. One that starts later writes above that position.
+        self.large_table.wait_for_relocation_flushes();
+        self.large_table.fp.fp_rebuild_after_relocation_wait();
         let layout = self.indexes.layout().clone();
 
         // Pass 1: queue async flushes for dirty entries past threshold and accumulate

@@ -5,6 +5,7 @@ use std::{path::Path, sync::Arc, thread, time::Duration};
 
 use crate::control::RelocateFiles;
 use crate::failpoints::FailPoint;
+use crate::flusher::RelocationFlush;
 use crate::key_shape::{KeyIndexing, KeySpace, KeySpaceConfig};
 use crate::large_table::Loader;
 use crate::latch::{Latch, LatchGuard};
@@ -2399,4 +2400,462 @@ fn stripe_crash_child(path: &Path, exit_code: i32) -> ! {
     // Crash: `process::exit` runs no destructors, so nothing is flushed or
     // closed on the way out.
     std::process::exit(exit_code)
+}
+
+/// Key of `k` the racing writes overwrite. It is not one
+/// `striped_key_overwritten` picks, so its live record sits in the first
+/// stripe and is relocated by the run's first relocation flush.
+const RACING_OVERWRITE_KEY: u64 = 1;
+/// Key of `k` the racing writes remove; relocated with the key above.
+const RACING_REMOVE_KEY: u64 = 7;
+/// Key of `k` the racing writes create.
+const RACING_NEW_KEY: u64 = 10 * STRIPED_KEYS;
+
+fn racing_value(tag: u8) -> Vec<u8> {
+    vec![tag; 64]
+}
+
+fn verify_relocation_flush_racing_data(db: &Db, label: &str) {
+    let ks = db.ks("k");
+    for i in 0..STRIPED_KEYS {
+        let expected = match i {
+            RACING_OVERWRITE_KEY => Some(racing_value(3).into()),
+            RACING_REMOVE_KEY => None,
+            _ if striped_key_overwritten(i) => Some(striped_value(i, 2).into()),
+            _ => Some(striped_value(i, 1).into()),
+        };
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            expected,
+            "{label}: key {i}"
+        );
+    }
+    assert_eq!(
+        db.get(ks, &RACING_NEW_KEY.to_be_bytes()).unwrap(),
+        Some(racing_value(4).into()),
+        "{label}: key created during the relocation flush"
+    );
+}
+
+/// A relocation flush rewrites its cell outside the row lock, so writes and
+/// reads on the cell proceed while it runs, and its completion keeps them
+/// over the copies it re-pointed: an overwrite and a removal of keys the
+/// parked flush relocated, and a new key. The run is parked on
+/// `fp_relocation_flush_before_completion`, after its first flush wrote the
+/// cell's new blobs and before it applied them; the writes would block on
+/// the row lock if the flush held it there.
+fn relocation_flush_lets_writes_through(sharded: bool) {
+    let dir = tempdir::TempDir::new("test_relocation_flush_off_lock").unwrap();
+    let config = relocation_test_config(sharded);
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(
+            dir.path(),
+            copy_and_drop_key_shape(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        write_striped_relocation_data(&db);
+        if sharded {
+            db.force_rebuild_control_region().unwrap();
+            db.wal_writer.wal_tracker_barrier();
+            assert!(
+                any_cell_sharded(&db, ks),
+                "test setup must produce a sharded cell"
+            );
+        }
+        // Setup flushes still in flight could complete as unmerges later.
+        db.large_table.flusher.barrier();
+        let unmerges_before = metrics.flush_update.with_label_values(&["unmerge"]).get();
+
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_relocation_flush_before_completion =
+            FailPoint::latch_counting(latch, arrivals.clone());
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let writer = {
+            let db = db.clone();
+            thread::spawn(move || {
+                db.insert(
+                    ks,
+                    RACING_OVERWRITE_KEY.to_be_bytes().to_vec(),
+                    racing_value(3),
+                )
+                .unwrap();
+                db.remove(ks, RACING_REMOVE_KEY.to_be_bytes().to_vec())
+                    .unwrap();
+                db.insert(ks, RACING_NEW_KEY.to_be_bytes().to_vec(), racing_value(4))
+                    .unwrap();
+                db.get(ks, &2u64.to_be_bytes()).unwrap()
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !writer.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "writes to the cell blocked behind the relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            writer.join().unwrap(),
+            Some(striped_value(2, 1).into()),
+            "read during the relocation flush"
+        );
+        assert_eq!(
+            arrivals.load(Ordering::SeqCst),
+            1,
+            "the relocation flush must still be parked"
+        );
+
+        drop(latch_guard);
+        relocation.join().unwrap();
+        assert!(
+            metrics.relocation_kept.with_label_values(&["k"]).get() > 0,
+            "relocation must have copied records"
+        );
+        assert!(
+            metrics.flush_update.with_label_values(&["unmerge"]).get() > unmerges_before,
+            "the parked flush must have completed over the racing writes"
+        );
+        let target = metrics.relocation_target_position.get() as u64;
+        assert!(target > 0, "the run must have had a target");
+        assert_eq!(
+            db.wal.min_wal_position(),
+            target,
+            "relocation must have reclaimed the WAL below its target"
+        );
+        verify_relocation_flush_racing_data(&db, "after relocation");
+        db.force_rebuild_control_region().unwrap();
+        verify_relocation_flush_racing_data(&db, "after a flush");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    verify_relocation_flush_racing_data(&db, "after reopen");
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through() {
+    relocation_flush_lets_writes_through(false);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_sharded() {
+    relocation_flush_lets_writes_through(true);
+}
+
+/// Writes `pad` keys from `*next_key` on, flushing them, until the index
+/// writer is `files` index files past where it was.
+fn advance_index_writer(db: &Db, next_key: &mut u64, files: u64) {
+    let pad = db.ks("pad");
+    let target = db.index_writer.position() + files * db.wal.wal_file_size();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while db.index_writer.position() < target {
+        assert!(
+            Instant::now() < deadline,
+            "pad writes did not move the index writer"
+        );
+        for _ in 0..1000 {
+            db.insert(pad, next_key.to_be_bytes().to_vec(), vec![5u8; 8])
+                .unwrap();
+            *next_key += 1;
+        }
+        db.large_table.flusher.barrier();
+    }
+}
+
+/// A control-region rebuild that starts while a relocation flush is between
+/// writing its blobs and applying them must not reclaim the index file that
+/// holds them. The cell's levels reference those blobs only once the flush
+/// completes, so a snapshot walk before that sees nothing live in their
+/// file. Writes to `pad` first move the index writer a file past the `k`
+/// cell's blobs, so the run's first flush writes the cell's new blobs into
+/// a file that holds nothing else live. The run is parked on
+/// `fp_relocation_flush_before_completion` after that flush; more `pad`
+/// writes then move the index writer two files further before a rebuild
+/// starts, so the file is below the rebuild's sparse-GC cutoff and every
+/// `pad` blob in it is superseded. The rebuild must not pass
+/// `wait_for_relocation_flushes` (`fp_rebuild_after_relocation_wait`) until
+/// the flush completes, and the relocated keys must stay readable after the
+/// run and after a reopen.
+#[test]
+fn test_rebuild_during_relocation_flush_keeps_its_blobs() {
+    let dir = tempdir::TempDir::new("test_rebuild_during_relocation_flush").unwrap();
+    let config = relocation_test_config(false);
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(
+            dir.path(),
+            copy_and_drop_key_shape(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        write_striped_relocation_data(&db);
+        let mut next_pad_key = 10 * STRIPED_KEYS;
+        advance_index_writer(&db, &mut next_pad_key, 1);
+
+        // Both failpoints are installed up front: a thread parked in one
+        // holds the failpoint table's read lock. The rebuild's only counts.
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let (rebuild_latch, rebuild_latch_guard) = Latch::new();
+        drop(rebuild_latch_guard);
+        let rebuild_arrivals = Arc::new(AtomicUsize::new(0));
+        {
+            let mut fp = db.large_table.fp.0.write();
+            fp.fp_relocation_flush_before_completion =
+                FailPoint::latch_counting(latch, arrivals.clone());
+            fp.fp_rebuild_after_relocation_wait =
+                FailPoint::latch_counting(rebuild_latch, rebuild_arrivals.clone());
+        }
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let rebuilds_past_wait = rebuild_arrivals.load(Ordering::SeqCst);
+        advance_index_writer(&db, &mut next_pad_key, 2);
+
+        let rebuild = {
+            let db = db.clone();
+            thread::spawn(move || db.force_rebuild_control_region().map(|_: u64| ()))
+        };
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            rebuild_arrivals.load(Ordering::SeqCst),
+            rebuilds_past_wait,
+            "no rebuild may pass its relocation wait while the flush is in flight"
+        );
+        assert!(!rebuild.is_finished(), "the rebuild must still be waiting");
+
+        drop(latch_guard);
+        relocation.join().unwrap();
+        rebuild.join().unwrap().unwrap();
+        assert!(
+            rebuild_arrivals.load(Ordering::SeqCst) > rebuilds_past_wait,
+            "the rebuild must pass its relocation wait once the flush completes"
+        );
+        verify_striped_relocation_data(&db, "after relocation");
+        db.force_rebuild_control_region().unwrap();
+        verify_striped_relocation_data(&db, "after a rebuild");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    verify_striped_relocation_data(&db, "after reopen");
+}
+
+/// A control-region rebuild whose walk visits a clean cell while that cell's
+/// relocation flush is pending must not raise the cell's `last_processed`:
+/// the flush's completion sets it to the frontier the flush captured, below
+/// the raised value, and a later rebuild that does not flush the cell would
+/// then store a lower `replay_from` than the raised one and trip the
+/// control-region store's monotonicity assert.
+///
+/// The rebuild passes `wait_for_relocation_flushes` with no flush in flight
+/// and parks on `fp_rebuild_after_relocation_wait`. The run's first
+/// relocation flush, on the clean `k` cell, then starts and parks on
+/// `fp_relocation_flush_before_completion`. Writes to `pad` move the frontier
+/// past the flush's, and the rebuild resumes: its pass 1 flushes `pad` at the
+/// new frontier, and its walk visits `k` with the flush pending. A write to
+/// `k` follows, so the cell stays dirty with the completion's frontier, and
+/// the stripe's rebuild, which with a large unload threshold does not flush
+/// it, stores the next control region.
+#[test]
+fn test_snapshot_during_clean_relocation_flush_keeps_replay_from_monotonic() {
+    let dir = tempdir::TempDir::new("test_snapshot_during_relocation_flush").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.snapshot_unload_threshold = 1 << 50;
+    let config = Arc::new(config);
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(
+            dir.path(),
+            copy_and_drop_key_shape(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        write_striped_relocation_data(&db);
+        for _ in 0..10 {
+            db.force_rebuild_control_region().unwrap();
+            db.large_table.flusher.barrier();
+            if db.is_all_clean() {
+                break;
+            }
+        }
+        assert!(db.is_all_clean(), "test setup must leave every cell clean");
+
+        // Both failpoints are installed up front: a thread parked in one
+        // holds the failpoint table's read lock.
+        let (rebuild_latch, rebuild_latch_guard) = Latch::new();
+        let rebuild_arrivals = Arc::new(AtomicUsize::new(0));
+        let (relocation_latch, relocation_latch_guard) = Latch::new();
+        let relocation_arrivals = Arc::new(AtomicUsize::new(0));
+        {
+            let mut fp = db.large_table.fp.0.write();
+            fp.fp_rebuild_after_relocation_wait =
+                FailPoint::latch_counting(rebuild_latch, rebuild_arrivals.clone());
+            fp.fp_relocation_flush_before_completion =
+                FailPoint::latch_counting(relocation_latch, relocation_arrivals.clone());
+        }
+        let rebuild = {
+            let db = db.clone();
+            thread::spawn(move || db.force_rebuild_control_region().map(|_: u64| ()))
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while rebuild_arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !rebuild.is_finished() && Instant::now() < deadline,
+                "the rebuild did not park after its relocation wait"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        while relocation_arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 0..4u64 {
+            db.insert(
+                db.ks("pad"),
+                (10 * STRIPED_KEYS + i).to_be_bytes().to_vec(),
+                vec![5u8; 8],
+            )
+            .unwrap();
+        }
+        db.wal_writer.wal_tracker_barrier();
+        drop(rebuild_latch_guard);
+        rebuild.join().unwrap().unwrap();
+        db.insert(ks, RACING_NEW_KEY.to_be_bytes().to_vec(), racing_value(4))
+            .unwrap();
+        drop(relocation_latch_guard);
+        relocation
+            .join()
+            .expect("the stripe's rebuild must not store a lower replay_from");
+        verify_striped_relocation_data(&db, "after relocation");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    verify_striped_relocation_data(&db, "after reopen");
+    assert_eq!(
+        db.get(db.ks("k"), &RACING_NEW_KEY.to_be_bytes()).unwrap(),
+        Some(racing_value(4).into()),
+        "after reopen: the write made during the relocation flush"
+    );
+}
+
+/// A relocation flush that waits for another flush of its cell holds
+/// nothing a control-region rebuild waits on: `wait_for_relocation_flushes`
+/// returns while the relocation flush is still waiting.
+#[test]
+fn test_relocation_flush_waiting_for_a_flush_does_not_block_rebuilds() {
+    let dir = tempdir::TempDir::new("test_relocation_flush_waiting").unwrap();
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        relocation_test_config(false),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    write_striped_relocation_data(&db);
+    db.large_table.flusher.barrier();
+    let cell_id = CellReference::first(&db, ks).unwrap().cell_id;
+    db.large_table
+        .set_pending_flush_for_test(db.ks_context(ks), &cell_id, true);
+
+    let relocation_flush = {
+        let db = db.clone();
+        let cell_id = cell_id.clone();
+        thread::spawn(move || {
+            db.large_table
+                .sync_flush_for_relocation(
+                    db.ks_context(ks),
+                    &cell_id,
+                    db.as_ref(),
+                    RelocationFlush::None,
+                )
+                .unwrap()
+                .len()
+        })
+    };
+    // Lets the relocation flush reach its wait.
+    thread::sleep(Duration::from_millis(200));
+    let wait = {
+        let db = db.clone();
+        thread::spawn(move || db.large_table.wait_for_relocation_flushes())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !wait.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let wait_returned = wait.is_finished();
+    let relocation_flush_waiting = !relocation_flush.is_finished();
+
+    db.large_table
+        .set_pending_flush_for_test(db.ks_context(ks), &cell_id, false);
+    wait.join().unwrap();
+    let _: usize = relocation_flush.join().unwrap();
+    assert!(
+        relocation_flush_waiting,
+        "the relocation flush must wait for the marked flush"
+    );
+    assert!(
+        wait_returned,
+        "a rebuild's wait must not wait on a relocation flush that is itself waiting"
+    );
 }
