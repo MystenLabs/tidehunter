@@ -2123,8 +2123,13 @@ fn drop_until_stop_marker(key: &[u8], _value: &[u8]) -> Decision {
 /// drops (see `drop_until_stop_marker`). `tail` holds a few records only, so
 /// they stay in its cell's dirty overlay until a flush.
 fn copy_and_drop_key_shape() -> KeyShape {
+    copy_and_drop_key_shape_with(KeySpaceConfig::new())
+}
+
+/// `copy_and_drop_key_shape` with `k_config` for `k`.
+fn copy_and_drop_key_shape_with(k_config: KeySpaceConfig) -> KeyShape {
     let mut ksb = KeyShapeBuilder::new();
-    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), k_config);
     for name in ["pad", "tail"] {
         ksb.add_key_space_config(
             name,
@@ -2443,19 +2448,26 @@ fn verify_relocation_flush_racing_data(db: &Db, label: &str) {
 /// parked flush relocated, and a new key. The run is parked on
 /// `fp_relocation_flush_before_completion`, after its first flush wrote the
 /// cell's new blobs and before it applied them; the writes would block on
-/// the row lock if the flush held it there.
-fn relocation_flush_lets_writes_through(sharded: bool) {
+/// the row lock if the flush held it there. With `promote`, `k` promotes its
+/// records to a second WAL generation, so the parked flush re-points the
+/// cell at side-WAL copies.
+fn relocation_flush_lets_writes_through(sharded: bool, promote: bool) {
     let dir = tempdir::TempDir::new("test_relocation_flush_off_lock").unwrap();
-    let config = relocation_test_config(sharded);
+    let mut config = Config::clone(&relocation_test_config(sharded));
+    if promote {
+        config.wal_generations = 2;
+    }
+    let config = Arc::new(config);
+    let key_shape = || {
+        if promote {
+            copy_and_drop_key_shape_with(KeySpaceConfig::new().with_promote_during_relocation(true))
+        } else {
+            copy_and_drop_key_shape()
+        }
+    };
     let metrics = Metrics::new();
     {
-        let db = Db::open(
-            dir.path(),
-            copy_and_drop_key_shape(),
-            config.clone(),
-            metrics.clone(),
-        )
-        .unwrap();
+        let db = Db::open(dir.path(), key_shape(), config.clone(), metrics.clone()).unwrap();
         let ks = db.ks("k");
         write_striped_relocation_data(&db);
         if sharded {
@@ -2532,6 +2544,11 @@ fn relocation_flush_lets_writes_through(sharded: bool) {
             metrics.relocation_kept.with_label_values(&["k"]).get() > 0,
             "relocation must have copied records"
         );
+        assert_eq!(
+            metrics.relocation_promoted.with_label_values(&["k"]).get() > 0,
+            promote,
+            "relocation must promote the copies exactly when the key space promotes"
+        );
         assert!(
             metrics.flush_update.with_label_values(&["unmerge"]).get() > unmerges_before,
             "the parked flush must have completed over the racing writes"
@@ -2548,24 +2565,28 @@ fn relocation_flush_lets_writes_through(sharded: bool) {
         verify_relocation_flush_racing_data(&db, "after a flush");
         db.wait_for_background_threads_to_finish();
     }
-    let db = Db::open(
-        dir.path(),
-        copy_and_drop_key_shape(),
-        config,
-        Metrics::new(),
-    )
-    .unwrap();
+    let db = Db::open(dir.path(), key_shape(), config, Metrics::new()).unwrap();
     verify_relocation_flush_racing_data(&db, "after reopen");
 }
 
 #[test]
 fn test_relocation_flush_lets_writes_through() {
-    relocation_flush_lets_writes_through(false);
+    relocation_flush_lets_writes_through(false, false);
 }
 
 #[test]
 fn test_relocation_flush_lets_writes_through_sharded() {
-    relocation_flush_lets_writes_through(true);
+    relocation_flush_lets_writes_through(true, false);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_promoted() {
+    relocation_flush_lets_writes_through(false, true);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_promoted_sharded() {
+    relocation_flush_lets_writes_through(true, true);
 }
 
 /// Writes `pad` keys from `*next_key` on, flushing them, until the index
