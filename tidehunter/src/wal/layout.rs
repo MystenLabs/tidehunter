@@ -112,9 +112,19 @@ impl WalLayout {
         WalFileId(offset / self.wal_file_size)
     }
 
-    /// Ids of the files that lie entirely below `offset`, lowest first.
-    pub(crate) fn files_below(&self, offset: u64) -> impl Iterator<Item = WalFileId> {
-        (0..self.locate_file(offset).0).map(WalFileId)
+    /// Ids of the files that hold an offset below `offset`, lowest first:
+    /// every file entirely below it and, unless `offset` is the start of a
+    /// file, the one it is in.
+    pub(crate) fn files_holding_offsets_below(
+        &self,
+        offset: u64,
+    ) -> impl Iterator<Item = WalFileId> {
+        (0..offset.div_ceil(self.wal_file_size)).map(WalFileId)
+    }
+
+    /// The offset `file` starts at.
+    pub(crate) fn file_start(&self, file: WalFileId) -> u64 {
+        file.0 * self.wal_file_size
     }
 
     pub fn file_for_map(&self, map_id: MapId) -> WalFileId {

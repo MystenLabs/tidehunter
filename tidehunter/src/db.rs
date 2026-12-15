@@ -726,13 +726,13 @@ impl Db {
                     std::fs::remove_file(&file)?;
                 }
             }
-            // The watermark is the allocator's frontier, and the allocator
-            // enters a new file before the mapper has created it. A control
-            // region stored at that moment, followed by a crash, leaves the
-            // watermark in a file that does not exist. Nothing was written
-            // there and every file below is present, so the missing file is
-            // the empty one the writer was waiting for: create it for the
-            // tail scan to start in.
+            // A store saves the watermark at the start of a file the mapper
+            // has not created yet when the allocator has entered that file
+            // (see `Wal::within_created_files`); a crash before the mapper
+            // creates it leaves the watermark at the start of a file that
+            // does not exist. Nothing was written there and every file below
+            // is present, so the missing file is the empty one the writer was
+            // waiting for: create it for the tail scan to start in.
             let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(durable));
             if !watermark_file.exists() {
                 let _: std::fs::File = Wal::open_file(&watermark_file, &layout)?;
@@ -811,9 +811,11 @@ impl Db {
                  {stored_watermark} the control region was stored at"
             )));
         }
-        // The file holding the watermark itself may not exist yet; every
-        // file below it was written and, unless reclaimed, is still needed.
-        for file_id in layout.files_below(durable) {
+        // Every file holding an offset below the watermark was written and,
+        // unless reclaimed, is still needed, the one the watermark is in
+        // included. A store never saves a watermark inside a file that does
+        // not exist yet, only at its start, where the file may be missing.
+        for file_id in layout.files_holding_offsets_below(durable) {
             if reclaimed.contains(&file_id) {
                 continue;
             }
@@ -2088,7 +2090,10 @@ impl Db {
         // the persisted watermark.
         let mut watermarks = Vec::with_capacity(self.generation_wals.len());
         for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
-            let durable = self.generation_writers[idx].position();
+            // Not above the start of a file the mapper has not created yet:
+            // nothing the snapshot points at is in it, and a reopen then
+            // finds every file holding an offset below the watermark.
+            let durable = gen_wal.within_created_files(self.generation_writers[idx].position());
             gen_wal.fsync_all()?;
             gen_watermark::save(&self.generation_paths[idx], durable)?;
             watermarks.push(durable);

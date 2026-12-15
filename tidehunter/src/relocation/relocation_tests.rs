@@ -3971,10 +3971,11 @@ fn test_read_from_missing_side_wal_file_is_an_error() {
     assert!(matches!(db.read_record(reclaimed), Ok(None)));
 }
 
-// The side-WAL watermark is the allocator's frontier, which enters a new file
-// before the mapper creates it. A control region stored at that moment and a
-// crash before the file appears leave the watermark in a file that does not
-// exist; the database must open and go on promoting from there.
+// The side-WAL allocator enters a new file before the mapper creates it; a
+// control region stored at that moment saves the watermark at the start of
+// that file. A crash before the file appears leaves the watermark at the start
+// of a file that does not exist; the database must open and go on promoting
+// from there.
 #[test]
 fn test_open_with_side_wal_watermark_in_file_not_created_yet() {
     let dir = tempdir::TempDir::new("test_side_wal_watermark_ahead").unwrap();
@@ -3984,8 +3985,7 @@ fn test_open_with_side_wal_watermark_in_file_not_created_yet() {
     let layout = config.wal_layout(WalKind::Replay);
     let newest_file = list_wal_files(&gen_path).into_iter().max().unwrap();
     let newest_id = u64::from_str_radix(newest_file.strip_prefix("wal_").unwrap(), 16).unwrap();
-    // One allocation into the file after the newest one.
-    let watermark = (newest_id + 1) * config.wal_file_size + layout.align(12 * 1000);
+    let watermark = (newest_id + 1) * config.wal_file_size;
     let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(watermark));
     assert!(!watermark_file.exists());
     crate::gen_watermark::save(&gen_path, watermark).unwrap();
@@ -4018,14 +4018,50 @@ fn test_open_with_side_wal_watermark_in_file_not_created_yet() {
         db.wait_for_background_threads_to_finish();
     }
 
-    // A watermark further ahead than the next file means files are missing.
+    // A watermark inside a file that does not exist, or further ahead than
+    // the next file, means files are missing.
     let newest_file = list_wal_files(&gen_path).into_iter().max().unwrap();
     let newest_id = u64::from_str_radix(newest_file.strip_prefix("wal_").unwrap(), 16).unwrap();
-    crate::gen_watermark::save(&gen_path, (newest_id + 2) * config.wal_file_size).unwrap();
+    for watermark in [
+        (newest_id + 1) * config.wal_file_size + layout.align(12 * 1000),
+        (newest_id + 2) * config.wal_file_size,
+    ] {
+        crate::gen_watermark::save(&gen_path, watermark).unwrap();
+        assert_open_reports_missing(
+            dir.path(),
+            &config,
+            "is missing below the durable watermark",
+        );
+    }
+}
+
+// The side-WAL file the durable watermark is in holds the newest promoted
+// records. A directory that lost it must not open with the file recreated
+// empty, the records in it reading as corrupt.
+#[test]
+fn test_open_fails_with_missing_side_wal_file_holding_the_watermark() {
+    let dir = tempdir::TempDir::new("test_side_wal_watermark_file_missing").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let gen_path = dir.path().join("gen0001");
+    let watermark = crate::gen_watermark::read(&gen_path).unwrap();
+    let layout = config.wal_layout(WalKind::Replay);
+    assert_ne!(
+        watermark % config.wal_file_size,
+        0,
+        "the watermark must be inside a file"
+    );
+    let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(watermark));
+    std::fs::remove_file(&watermark_file).unwrap();
+
     assert_open_reports_missing(
         dir.path(),
         &config,
-        "is missing below the durable watermark",
+        &format!("{} is missing", watermark_file.display()),
+    );
+    assert!(
+        !watermark_file.exists(),
+        "a failed open must not recreate it"
     );
 }
 

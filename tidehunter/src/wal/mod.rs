@@ -550,6 +550,19 @@ impl Wal {
         Ok(())
     }
 
+    /// `position`, or the start of the file it is in when this WAL has not
+    /// created that file yet. The allocator enters a new file before the
+    /// mapper creates it, so the writer's position can be in a file that does
+    /// not exist, while every frame written so far is in one that does.
+    pub(crate) fn within_created_files(&self, position: u64) -> u64 {
+        let file = self.layout.locate_file(position);
+        if self.files.load().get_checked(file).is_some() {
+            position
+        } else {
+            self.layout.file_start(file)
+        }
+    }
+
     /// Get the minimum WAL position based on the oldest WAL file present.
     /// For sparsely-GC'd WALs (index) this is the lowest still-live file id;
     /// it is not a guarantee that every byte below it has been reclaimed.
@@ -986,6 +999,32 @@ mod tests {
     use crate::wal::position::WalFileId;
     use bytes::{BufMut, BytesMut};
     use std::collections::HashSet;
+
+    /// A position in a file the WAL has not created yet is clamped to the
+    /// start of that file; one in a created file is left alone.
+    #[test]
+    fn test_within_created_files() {
+        let dir = tempdir::TempDir::new("test-within-created-files").unwrap();
+        let layout = WalLayout {
+            frag_size: 1024,
+            max_maps: 3,
+            direct_io: false,
+            wal_file_size: 10 << 12,
+            kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
+        };
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        assert_eq!(wal.file_ids(), vec![WalFileId(0)]);
+        assert_eq!(wal.within_created_files(100), 100);
+        assert_eq!(
+            wal.within_created_files(layout.wal_file_size + 100),
+            layout.wal_file_size
+        );
+        assert_eq!(
+            wal.within_created_files(layout.wal_file_size),
+            layout.wal_file_size
+        );
+    }
 
     #[test]
     fn test_wal() {
