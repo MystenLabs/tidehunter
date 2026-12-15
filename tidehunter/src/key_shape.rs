@@ -552,6 +552,13 @@ impl KeySpaceDesc {
         self.config.promote_after_passes
     }
 
+    /// Whether `other` has the same promotion settings
+    /// (`promote_during_relocation`, `promote_after_passes`).
+    fn promotion_matches(&self, other: &KeySpaceDesc) -> bool {
+        self.promote_during_relocation() == other.promote_during_relocation()
+            && self.promote_after_passes() == other.promote_after_passes()
+    }
+
     #[doc(hidden)] // Used by tools/tideconsole to display keyspace names
     pub fn name(&self) -> &str {
         &self.name
@@ -879,6 +886,10 @@ impl KeyShape {
                     // The declared config overrides the registry's, but its
                     // on-disk layout (mutexes/key type/indexing) must match.
                     desc.assert_layout_matches(reg);
+                    // A process that does not declare the key space runs it
+                    // with the registry's config, so the registry follows
+                    // the promotion settings it was last declared with.
+                    changed |= !desc.promotion_matches(reg);
                     exposed.insert(desc.name().to_string(), id);
                     ordered.push(desc.with_id(id));
                 }

@@ -494,7 +494,10 @@ impl Db {
     /// `wal_generations` can be raised later. Once records are promoted the
     /// value the control region was stored with is one the database is known
     /// to open with (see `validate_wal_generations`), which the file's may
-    /// not be, so that value replaces the file's.
+    /// not be, so that value replaces the file's. Before that, a key space
+    /// the stored registry has promoting opens only with a side WAL (see
+    /// `validate_key_shape_against_config`), so the value is raised to 2.
+    /// A control region whose head cannot be read leaves the file's value.
     #[doc(hidden)] // Used by tools/tideconsole for loading database config
     pub fn load_config(path: &Path) -> DbResult<Config> {
         let config_file_path = Self::config_file_path(path);
@@ -512,10 +515,20 @@ impl Db {
                 format!("Failed to deserialize config: {e}"),
             ))
         })?;
-        if let Some(wal_generations) =
-            ControlRegion::stored_wal_generations(&path.join(CONTROL_REGION_FILE))?
+        if let Ok(Some(wal_generations)) =
+            ControlRegion::stored_wal_generations(&path.join(CONTROL_REGION_FILE))
         {
             config.wal_generations = wal_generations;
+        }
+        let registry_promotes = || {
+            Self::load_key_shape(path).is_ok_and(|key_shape| {
+                key_shape
+                    .iter_ks()
+                    .any(|ks| !ks.destroyed() && ks.promote_during_relocation())
+            })
+        };
+        if config.wal_generations < 2 && registry_promotes() {
+            config.wal_generations = 2;
         }
         Ok(config)
     }

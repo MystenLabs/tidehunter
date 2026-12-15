@@ -3721,6 +3721,78 @@ fn plain_key_shape() -> KeyShape {
     ksb.build()
 }
 
+// A process that does not declare a key space runs it with the config the
+// registry holds, so the registry follows the promotion setting the key space
+// was last declared with, even when no key space is added or destroyed.
+#[test]
+fn test_registry_follows_the_declared_promotion_setting() {
+    let dir = tempdir::TempDir::new("test_registry_promotion_setting").unwrap();
+    let config = Arc::new(two_generation_config());
+    let open = |key_shape: KeyShape| {
+        Db::open(dir.path(), key_shape, config.clone(), Metrics::new())
+            .unwrap()
+            .wait_for_background_threads_to_finish()
+    };
+    let registry_promotes = || {
+        Db::load_key_shape(dir.path())
+            .unwrap()
+            .iter_ks()
+            .find(|ks| ks.name() == "k")
+            .unwrap()
+            .promote_during_relocation()
+    };
+    open(promoting_key_shape());
+    assert!(registry_promotes());
+    open(plain_key_shape());
+    assert!(!registry_promotes());
+    open(promoting_key_shape());
+    assert!(registry_promotes());
+}
+
+// config.yaml keeps the wal_generations a database was created with. Before
+// a control region with side-WAL state is stored, Db::load_config raises it
+// for a registry with a promoting key space, which opens only with a side
+// WAL, so a tool opening the database with the stored config and shape does
+// not fail.
+#[test]
+fn test_load_config_raises_wal_generations_for_a_promoting_registry() {
+    let dir = tempdir::TempDir::new("test_load_config_promoting_registry").unwrap();
+    let mut config = two_generation_config();
+    config.wal_generations = 1;
+    Db::open(
+        dir.path(),
+        plain_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+    config.wal_generations = 2;
+    Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+    assert_eq!(
+        ControlRegion::stored_wal_generations(&dir.path().join(CONTROL_REGION_FILE)).unwrap(),
+        None,
+        "no side-WAL state is stored before a promotion"
+    );
+    let loaded = Db::load_config(dir.path()).unwrap();
+    assert_eq!(loaded.wal_generations, 2);
+    Db::open(
+        dir.path(),
+        Db::load_key_shape(dir.path()).unwrap(),
+        Arc::new(loaded),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+}
+
 // Promoted records live in a side WAL; a single generation has none to read
 // them from.
 #[test]
