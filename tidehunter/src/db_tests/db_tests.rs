@@ -2959,6 +2959,233 @@ fn test_interrupted_state_snapshot_restore_blocks_open() {
     );
 }
 
+/// Opens a database at `db_path` with one key, stores a control region,
+/// saves a state snapshot to `snapshot_path` and writes a second key.
+fn database_with_state_snapshot(
+    db_path: &Path,
+    snapshot_path: &Path,
+    key_shape: &KeyShape,
+    config: &Arc<Config>,
+) {
+    let db = Db::open(db_path, key_shape.clone(), config.clone(), Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+    db.rebuild_control_region().unwrap();
+    db.create_state_snapshot(PathBuf::from(snapshot_path))
+        .unwrap();
+    db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+    db.rebuild_control_region().unwrap();
+}
+
+/// A restore that fails before it installs the saved control region leaves
+/// the database as it was and openable.
+#[test]
+fn test_failed_state_snapshot_restore_leaves_the_database_openable() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-failed-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-failed").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    // A directory where the restore writes the saved control region makes
+    // it fail before the rename.
+    let blocker = db_path.path().join("cr.restore");
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("file"), [0u8]).unwrap();
+    let restored = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    );
+    assert!(restored.is_err(), "the restore must fail");
+    drop(restored);
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), Some(vec![10].into()));
+    }
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+}
+
+/// A restore interrupted after it wrote the saved control region next to
+/// the database's completes when run again, even when that copy and the
+/// snapshot's file are read-only.
+#[test]
+fn test_interrupted_state_snapshot_restore_from_a_read_only_snapshot_completes() {
+    use std::os::unix::fs::PermissionsExt;
+    let db_path = tempdir::TempDir::new("test-state-snapshot-read-only-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-read-only").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    let read_only = std::fs::Permissions::from_mode(0o444);
+    let saved = snapshot_path.path().join(CONTROL_REGION_FILE);
+    std::fs::set_permissions(&saved, read_only.clone()).unwrap();
+    // What a restore interrupted before its rename leaves.
+    std::fs::File::create(
+        db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE),
+    )
+    .unwrap();
+    let leftover = db_path.path().join("cr.restore");
+    std::fs::copy(&saved, &leftover).unwrap();
+    std::fs::set_permissions(&leftover, read_only).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+}
+
+/// A restore of a snapshot is refused once the first main-WAL file below
+/// its pointer changed: here a restore of an earlier snapshot truncated the
+/// file below it and a later write landed there.
+#[test]
+fn test_state_snapshot_restore_refused_after_the_wal_below_it_changed() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-wal-changed-db").unwrap();
+    let first = tempdir::TempDir::new("test-state-snapshot-wal-changed-1").unwrap();
+    let second = tempdir::TempDir::new("test-state-snapshot-wal-changed-2").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(first.path()))
+            .unwrap();
+        db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(second.path()))
+            .unwrap();
+    }
+    {
+        let db = Db::restore_state_snapshot(
+            PathBuf::from(first.path()),
+            PathBuf::from(db_path.path()),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.single_ks(), vec![11, 12, 13, 14], vec![15])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    match Db::restore_state_snapshot(
+        PathBuf::from(second.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+            assert!(err.to_string().contains("main-WAL"), "{err}");
+        }
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the restore must be refused"),
+    }
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    assert_eq!(
+        db.get(ks, &[11, 12, 13, 14]).unwrap(),
+        Some(vec![15].into())
+    );
+}
+
+/// A restore of a snapshot is refused once an index blob its control
+/// region references was overwritten: after a drop of the cell holding the
+/// highest one, the index writer reopens below it and writes over it.
+#[test]
+fn test_state_snapshot_restore_refused_after_an_index_blob_was_overwritten() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-index-overwritten-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-index-overwritten").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(10, 2, KeyType::uniform(2));
+    let ks = KeySpaces::from_key_shape(&key_shape).single();
+    let low = hex!("00000000000000000000");
+    let high = hex!("80000000000000000000");
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(ks, low, vec![1]).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.insert(ks, high, vec![2]).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        let ksd = db.key_shape.ks(ks);
+        let (first, last) = ksd.cell_range(&ksd.cell_id(&high));
+        db.drop_cells_in_range(ks, &first, &last).unwrap();
+        db.force_rebuild_control_region().unwrap();
+    }
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(ks, hex!("00000000000000000001"), vec![3])
+            .unwrap();
+        db.force_rebuild_control_region().unwrap();
+    }
+    match Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+            assert!(err.to_string().contains("index blob"), "{err}");
+        }
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the restore must be refused"),
+    }
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    assert_eq!(db.get(ks, &low).unwrap(), Some(vec![1].into()));
+}
+
 #[test]
 fn test_state_snapshot_empty() {
     let db_path = tempdir::TempDir::new("test-state-snapshot-empty-db").unwrap();

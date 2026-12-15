@@ -8,7 +8,7 @@ use crate::wal::layout::WalLayout;
 use crate::wal::position::WalFileId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -323,7 +323,7 @@ impl ControlRegion {
     /// `path`: `Some` when the file carries side-WAL state, `None` when it
     /// does not or does not exist. Reads only the head of the file.
     pub(crate) fn stored_wal_generations(path: &Path) -> io::Result<Option<u8>> {
-        let mut file = match fs::File::open(path) {
+        let mut file = match File::open(path) {
             Ok(file) => BufReader::new(file),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
@@ -545,7 +545,7 @@ impl ControlRegionStore {
 
     /// Writes `bytes` to a new file at `path` and syncs it.
     fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = fs::File::create(path)?;
+        let mut file = File::create(path)?;
         file.write_all(bytes)?;
         file.sync_all()
     }
@@ -557,7 +557,7 @@ impl ControlRegionStore {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        fs::File::open(directory)?.sync_all()
+        File::open(directory)?.sync_all()
     }
 
     /// The path to the control region file

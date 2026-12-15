@@ -2615,7 +2615,11 @@ impl Db {
     /// end of its first file or relocation reclaimed that file, and while a
     /// side WAL holds records, whose files the snapshot does not save. No
     /// control region is stored while the snapshot is taken, so the saved
-    /// one references no position at or above the saved one.
+    /// one references no position at or above the saved one. Every frame
+    /// below the saved position is written and synced before the snapshot's
+    /// files are: after a crash the writer resumes at the end of the last
+    /// intact frame, and a restore replays the main WAL up to the saved
+    /// position as the snapshot's own history.
     pub fn create_state_snapshot(&self, snapshot_path: PathBuf) -> DbResult<()> {
         let guard = self.control_region_store.lock();
         let wal_position = self.wal_writer.position();
@@ -2638,7 +2642,9 @@ impl Db {
         {
             return Err(state_snapshot::unsupported("a side WAL holds records").into());
         }
-        state_snapshot::create(&wal_position, guard.path(), snapshot_path)
+        self.wal_writer.wait_processed();
+        let _: u64 = self.wal.fsync_from(0)?;
+        state_snapshot::create(wal_position, guard.path(), &self.config, snapshot_path)
     }
 
     /// Restore the database from a snapshot
