@@ -5,10 +5,11 @@ use crate::db::{CONTROL_REGION_FILE, Db, DbResult};
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
+use crate::relocation::watermark::RELOCATION_FILE;
 use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::WalFileId;
 use crc32fast::Hasher;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,9 @@ const CHECK_FILE: &str = "check";
 /// that has it.
 pub(crate) const RESTORE_IN_PROGRESS_FILE: &str = "restore_in_progress";
 
-/// The extension of the file a restore writes the saved control region to
-/// before renaming it over the database's.
-const RESTORED_CONTROL_REGION_EXTENSION: &str = "restore";
+/// The extension of the files a restore writes the saved control region and
+/// key-space registry to before renaming them over the database's.
+const RESTORED_FILE_EXTENSION: &str = "restore";
 
 /// Return the path to the control region file in the specified directory.
 fn control_region_path(dir: PathBuf) -> PathBuf {
@@ -49,21 +50,24 @@ fn wal_position_path(dir: PathBuf) -> PathBuf {
     dir.join(WAL_POSITION_FILE)
 }
 
-/// A state snapshot taken but not written yet: the control region, the WAL
-/// pointer and the parts of the [`SnapshotCheck`] that can change once the
-/// control-region lock is released.
+/// A state snapshot taken but not written yet: the control region, the
+/// key-space registry, the WAL pointer and the parts of the
+/// [`SnapshotCheck`] that can change once the control-region lock is
+/// released.
 pub(crate) struct PendingSnapshot {
     control_region: Vec<u8>,
+    registry: Vec<u8>,
     wal_position: u64,
     index_checksum: u32,
     first_wal_file: File,
 }
 
 impl PendingSnapshot {
-    /// Reads the control region stored at `control_region_path` and the
-    /// frame headers of the index blobs it references, and opens the first
-    /// main-WAL file. The caller holds the control-region lock, so neither
-    /// the control region nor those blobs change meanwhile, and has made the
+    /// Reads the control region stored at `control_region_path`, the
+    /// key-space registry next to it and the frame headers of the index
+    /// blobs the control region references, and opens the first main-WAL
+    /// file. The caller holds the control-region lock, so neither the
+    /// control region nor those blobs change meanwhile, and has made the
     /// main WAL durable up to `wal_position`.
     pub(crate) fn capture(
         control_region_path: &Path,
@@ -72,6 +76,7 @@ impl PendingSnapshot {
     ) -> io::Result<Self> {
         let database_path = directory_of(control_region_path);
         let control_region = fs::read(control_region_path)?;
+        let registry = fs::read(Db::shape_v2_file_path(database_path))?;
         let index_checksum = index_checksum(database_path, config, &control_region)?;
         let first_wal_file = File::open(file_path(
             database_path,
@@ -80,6 +85,7 @@ impl PendingSnapshot {
         ))?;
         Ok(Self {
             control_region,
+            registry,
             wal_position,
             index_checksum,
             first_wal_file,
@@ -87,8 +93,8 @@ impl PendingSnapshot {
     }
 
     /// Writes the snapshot to `destination_path`: the control region, the
-    /// WAL pointer and the [`SnapshotCheck`], each file synced, and then the
-    /// directory. Hashes the first main-WAL file up to the pointer, which
+    /// key-space registry, the WAL pointer and the [`SnapshotCheck`], each
+    /// file synced, and then the directory. Hashes the first main-WAL file up to the pointer, which
     /// runs without the control-region lock: the bytes below the pointer do
     /// not change while the database is open, and the file was opened
     /// before the lock was released, so a deletion since does not matter.
@@ -101,6 +107,7 @@ impl PendingSnapshot {
             &control_region_path(destination_path.clone()),
             &self.control_region,
         )?;
+        write_synced(&Db::shape_v2_file_path(&destination_path), &self.registry)?;
         write_synced(
             &wal_position_path(destination_path.clone()),
             &bincode::serialize(&self.wal_position).expect("Wal position should be serializable"),
@@ -237,10 +244,12 @@ pub(crate) fn check_no_interrupted_restore(database_path: &Path) -> io::Result<(
 }
 
 /// Load the state snapshot from the saved files. It replaces the control
-/// region with the saved one and rewinds the database to the saved WAL
-/// pointer: the first main-WAL file is truncated there, every later one
-/// (which holds only records written after the snapshot) deleted, and the
-/// side-WAL directories, empty when the snapshot was taken, removed.
+/// region and the key-space registry with the saved ones and rewinds the
+/// database to the saved WAL pointer: the first main-WAL file is truncated
+/// there, every later one (which holds only records written after the
+/// snapshot) deleted, the side-WAL directories, empty when the snapshot was
+/// taken, removed, and the cursor of an index-based relocation run, which
+/// counts on the WAL and control region as they were, deleted.
 ///
 /// A snapshot is taken only while the main WAL is within its first file and
 /// the side WALs are empty (see `Db::create_state_snapshot`). The restore is
@@ -256,7 +265,8 @@ pub(crate) fn check_no_interrupted_restore(database_path: &Path) -> io::Result<(
 /// in between leaves a database that does not open until the restore is run
 /// again, rather than one with the saved control region and the WAL written
 /// since. An error before the rename takes the marker back, unless an
-/// earlier restore left it, so the database opens as before.
+/// earlier restore left it, so the database opens as before. The database
+/// lock is held from the checks until the restored database is open.
 pub fn load(
     snapshot_path: PathBuf,
     database_path: PathBuf,
@@ -265,11 +275,15 @@ pub fn load(
     metrics: Arc<Metrics>,
 ) -> DbResult<Arc<Db>> {
     // Load the WAL pointer from file
-    let saved_wal_position_path = wal_position_path(snapshot_path.clone());
-    let serialized_wal_position = fs::read(&saved_wal_position_path)?;
+    let serialized_wal_position = fs::read(wal_position_path(snapshot_path.clone()))?;
     let last_wal_position: u64 = bincode::deserialize(&serialized_wal_position)?;
-    let saved_check_path = snapshot_path.join(CHECK_FILE);
-    let saved_control_region = fs::read(control_region_path(snapshot_path))?;
+    let saved_control_region = fs::read(control_region_path(snapshot_path.clone()))?;
+    let saved_check = read_saved(&snapshot_path.join(CHECK_FILE), "check file")?;
+    let saved_check = SnapshotCheck::from_bytes(&saved_check)?;
+    let saved_registry = read_saved(
+        &Db::shape_v2_file_path(&snapshot_path),
+        "key-space registry",
+    )?;
 
     let lock = DbLock::acquire(&database_path, config.open_lock_retry_timeout)?;
     let main_layout = config.wal_layout(WalKind::Replay);
@@ -285,13 +299,6 @@ pub fn load(
         &config.wal_layout(WalKind::Index),
         &saved_control_region,
     )?;
-    let saved_check = match fs::read(&saved_check_path) {
-        Ok(bytes) => SnapshotCheck::from_bytes(&bytes)?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(unsupported("the snapshot has no check file").into());
-        }
-        Err(err) => return Err(err.into()),
-    };
     let check = SnapshotCheck::compute(
         &database_path,
         &config,
@@ -314,7 +321,7 @@ pub fn load(
     let interrupted = marker.exists();
     let db_control_region_path = control_region_path(database_path.clone());
     let restored_control_region_path =
-        db_control_region_path.with_extension(RESTORED_CONTROL_REGION_EXTENSION);
+        db_control_region_path.with_extension(RESTORED_FILE_EXTENSION);
     if let Err(err) = install_control_region(
         &database_path,
         &marker,
@@ -332,15 +339,21 @@ pub fn load(
     }
     sync_directory(&database_path)?;
 
+    // A key space destroyed since the snapshot has data in the saved
+    // control region, which the registry's tombstone would hide.
+    let registry_path = Db::shape_v2_file_path(&database_path);
+    let restored_registry_path = registry_path.with_extension(RESTORED_FILE_EXTENSION);
+    remove_if_present(&restored_registry_path)?;
+    write_synced(&restored_registry_path, &saved_registry)?;
+    fs::rename(&restored_registry_path, &registry_path)?;
     // Rewind the WAL to the snapshot. Later main-WAL files go highest first,
     // so the files left are always a prefix.
-    let later_files: Vec<u64> = file_numbers(&database_path, &main_layout)?
+    for (_, path) in wal_files(&database_path, &main_layout)?
         .into_iter()
         .rev()
-        .filter(|number| *number != 0)
-        .collect();
-    for number in later_files {
-        fs::remove_file(file_path(&database_path, &main_layout, number))?;
+        .filter(|(number, _)| *number != 0)
+    {
+        fs::remove_file(path)?;
     }
     for side_wal_dir in side_wal_dirs(&database_path)? {
         fs::remove_dir_all(side_wal_dir)?;
@@ -350,13 +363,24 @@ pub fn load(
         file.set_len(last_wal_position)?;
         file.sync_all()?;
     }
+    remove_if_present(&database_path.join(RELOCATION_FILE))?;
     sync_directory(&database_path)?;
 
     fs::remove_file(&marker)?;
     sync_directory(&database_path)?;
-    drop(lock);
 
-    Db::open(&database_path, key_shape, config, metrics)
+    Db::open_locked(&database_path, lock, key_shape, config, metrics)
+}
+
+/// Reads the file at `path` of a saved snapshot, its `what`; a snapshot
+/// without it is unsupported.
+fn read_saved(path: &Path, what: &str) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(unsupported(&format!("the snapshot has no {what}")))
+        }
+        result => result,
+    }
 }
 
 /// Fails unless every index file the control region `saved_control_region`
@@ -369,18 +393,21 @@ fn check_index_files(
     layout: &WalLayout,
     saved_control_region: &[u8],
 ) -> io::Result<()> {
-    let present = file_numbers(database_path, layout)?;
+    let present = wal_files(database_path, layout)?;
     let referenced: BTreeSet<u64> = ControlRegion::index_positions(saved_control_region)?
         .into_iter()
         .map(|position| position.offset() / layout.wal_file_size)
         .collect();
     let resume_from = referenced.last().copied().unwrap_or(0);
-    let resumed_through = present.last().copied().unwrap_or(0).max(resume_from);
+    let resumed_through = present
+        .last_key_value()
+        .map_or(0, |(number, _)| *number)
+        .max(resume_from);
     let missing = referenced
         .iter()
         .copied()
         .chain(resume_from..=resumed_through)
-        .find(|number| !present.contains(number));
+        .find(|number| !present.contains_key(number));
     match missing {
         Some(number) => Err(unsupported(&format!(
             "index file {} the snapshot needs was deleted since",
@@ -390,21 +417,33 @@ fn check_index_files(
     }
 }
 
-/// The numbers of the files of the WAL `layout` describes in `dir`.
-fn file_numbers(dir: &Path, layout: &WalLayout) -> io::Result<BTreeSet<u64>> {
+/// The files of the WAL `layout` describes in `dir`, by number: each regular
+/// file named as the WAL names its file of that number (`wal_` or `index_`
+/// and 16 lowercase hex digits) whose start offset fits in a `u64`.
+fn wal_files(dir: &Path, layout: &WalLayout) -> io::Result<BTreeMap<u64, PathBuf>> {
     let prefix = format!("{}_", layout.kind.name());
-    let mut numbers = BTreeSet::new();
+    let mut files = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        if let Some(number) = name
+        let entry = entry?;
+        let number = entry
+            .file_name()
             .to_str()
             .and_then(|name| name.strip_prefix(&prefix))
+            .filter(|hex| {
+                hex.len() == 16
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .filter(|number| number.checked_mul(layout.wal_file_size).is_some());
+        if let Some(number) = number
+            && entry.file_type()?.is_file()
         {
-            numbers.insert(number);
+            files.insert(number, entry.path());
         }
     }
-    Ok(numbers)
+    Ok(files)
 }
 
 /// The path of file `number` of the WAL `layout` describes in `dir`.

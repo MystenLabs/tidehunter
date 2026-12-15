@@ -393,3 +393,35 @@ fn test_destroy_unknown_keyspace_panics() {
     let (db, _ks) = open_shape(dir.path(), &["a"], &config);
     db.destroy_key_space("nope").unwrap();
 }
+
+/// A state snapshot saves the key-space registry with the control region: a
+/// key space destroyed after the snapshot is live again once it is restored,
+/// with the data the snapshot holds for it.
+#[test]
+fn test_state_snapshot_restore_brings_back_a_key_space_destroyed_since() {
+    let dir = tempdir::TempDir::new("test-destroy-keyspace-snapshot").unwrap();
+    let snapshot = tempdir::TempDir::new("test-destroy-keyspace-snapshot-saved").unwrap();
+    let config = Arc::new(Config::small());
+    {
+        let (db, ks) = open_shape(dir.path(), &["a", "b"], &config);
+        write_all(&db, ks[0], b"va");
+        write_all(&db, ks[1], b"vb");
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(snapshot.path().to_path_buf())
+            .unwrap();
+    }
+    {
+        let (db, _ks) = open_shape(dir.path(), &["a"], &config);
+        db.destroy_key_space("b").unwrap();
+    }
+    let db = Db::restore_state_snapshot(
+        snapshot.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        shape(&["a", "b"]),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    assert_all(&db, db.ks("a"), b"va");
+    assert_all(&db, db.ks("b"), b"vb");
+}

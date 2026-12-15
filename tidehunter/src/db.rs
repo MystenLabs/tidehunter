@@ -181,9 +181,22 @@ impl Db {
         config: Arc<Config>,
         metrics: Arc<Metrics>,
     ) -> DbResult<Arc<Self>> {
+        let lock = DbLock::acquire(path, config.open_lock_retry_timeout)?;
+        Self::open_locked(path, lock, key_shape, config, metrics)
+    }
+
+    /// [`Self::open`] with the database's lock already held: a state-snapshot
+    /// restore keeps it from before it rewinds the database until the
+    /// database is open.
+    pub(crate) fn open_locked(
+        path: &Path,
+        lock: DbLock,
+        key_shape: KeyShape,
+        config: Arc<Config>,
+        metrics: Arc<Metrics>,
+    ) -> DbResult<Arc<Self>> {
         config.validate();
         let path = path.canonicalize()?;
-        let lock = DbLock::acquire(&path, config.open_lock_retry_timeout)?;
         state_snapshot::check_no_interrupted_restore(&path)?;
         let (key_shape, keyspaces, registry_dirty) = Self::reconcile_key_shape(&path, key_shape)?;
         // Validate the *reconciled* shape: a keyspace retained from the

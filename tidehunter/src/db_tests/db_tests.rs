@@ -3186,6 +3186,38 @@ fn test_state_snapshot_restore_refused_after_an_index_blob_was_overwritten() {
     assert_eq!(db.get(ks, &low).unwrap(), Some(vec![1].into()));
 }
 
+/// A restore rewinds only the WAL files named as the WAL names them, so a
+/// stray file whose name merely parses as a file number is left alone, and
+/// it deletes the cursor of an index-based relocation run, which counts on
+/// the WAL and control region the restore replaces.
+#[test]
+fn test_state_snapshot_restore_ignores_stray_wal_names_and_drops_the_relocation_cursor() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-stray-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-stray").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    database_with_state_snapshot(db_path.path(), snapshot_path.path(), &key_shape, &config);
+    let stray = db_path.path().join("wal_1");
+    std::fs::write(&stray, [0u8]).unwrap();
+    let cursor = db_path
+        .path()
+        .join(crate::relocation::watermark::RELOCATION_FILE);
+    std::fs::write(&cursor, [0u8]).unwrap();
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+    assert!(stray.exists(), "the restore must leave {stray:?} alone");
+    assert!(!cursor.exists(), "the restore must delete {cursor:?}");
+}
+
 /// A state snapshot taken while a write is between taking its WAL position
 /// and reporting it to the WAL tracker waits for that write, so its frame is
 /// in the main WAL before the snapshot's check reads the bytes below the
