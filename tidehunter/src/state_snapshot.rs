@@ -7,8 +7,9 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::WalFileId;
+use crc32fast::Hasher;
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,36 +49,65 @@ fn wal_position_path(dir: PathBuf) -> PathBuf {
     dir.join(WAL_POSITION_FILE)
 }
 
-/// Create a state snapshot in `destination_path`: a copy of the control
-/// region at `source_control_region_path`, the WAL pointer `wal_position`
-/// and the [`SnapshotCheck`] of the database bytes the snapshot depends on.
-/// Each file is synced, and then the directory. The caller makes the main
-/// WAL durable up to `wal_position` first and stores no control region
-/// meanwhile.
-pub fn create(
+/// A state snapshot taken but not written yet: the control region, the WAL
+/// pointer and the parts of the [`SnapshotCheck`] that can change once the
+/// control-region lock is released.
+pub(crate) struct PendingSnapshot {
+    control_region: Vec<u8>,
     wal_position: u64,
-    source_control_region_path: &Path,
-    config: &Config,
-    destination_path: PathBuf,
-) -> DbResult<()> {
-    let database_path = directory_of(source_control_region_path);
-    let check = SnapshotCheck::compute(
-        database_path,
-        config,
-        source_control_region_path,
-        wal_position,
-    )?;
-    write_synced(
-        &control_region_path(destination_path.clone()),
-        &fs::read(source_control_region_path)?,
-    )?;
-    write_synced(
-        &wal_position_path(destination_path.clone()),
-        &bincode::serialize(&wal_position).expect("Wal position should be serializable"),
-    )?;
-    write_synced(&destination_path.join(CHECK_FILE), &check.to_bytes())?;
-    sync_directory(&destination_path)?;
-    Ok(())
+    index_checksum: u32,
+    first_wal_file: File,
+}
+
+impl PendingSnapshot {
+    /// Reads the control region stored at `control_region_path` and the
+    /// frame headers of the index blobs it references, and opens the first
+    /// main-WAL file. The caller holds the control-region lock, so neither
+    /// the control region nor those blobs change meanwhile, and has made the
+    /// main WAL durable up to `wal_position`.
+    pub(crate) fn capture(
+        control_region_path: &Path,
+        config: &Config,
+        wal_position: u64,
+    ) -> io::Result<Self> {
+        let database_path = directory_of(control_region_path);
+        let control_region = fs::read(control_region_path)?;
+        let index_checksum = index_checksum(database_path, config, &control_region)?;
+        let first_wal_file = File::open(file_path(
+            database_path,
+            &config.wal_layout(WalKind::Replay),
+            0,
+        ))?;
+        Ok(Self {
+            control_region,
+            wal_position,
+            index_checksum,
+            first_wal_file,
+        })
+    }
+
+    /// Writes the snapshot to `destination_path`: the control region, the
+    /// WAL pointer and the [`SnapshotCheck`], each file synced, and then the
+    /// directory. Hashes the first main-WAL file up to the pointer, which
+    /// runs without the control-region lock: the bytes below the pointer do
+    /// not change while the database is open, and the file was opened
+    /// before the lock was released, so a deletion since does not matter.
+    pub(crate) fn save(self, destination_path: PathBuf) -> io::Result<()> {
+        let check = SnapshotCheck {
+            wal: wal_checksum(self.first_wal_file, self.wal_position)?,
+            index: self.index_checksum,
+        };
+        write_synced(
+            &control_region_path(destination_path.clone()),
+            &self.control_region,
+        )?;
+        write_synced(
+            &wal_position_path(destination_path.clone()),
+            &bincode::serialize(&self.wal_position).expect("Wal position should be serializable"),
+        )?;
+        write_synced(&destination_path.join(CHECK_FILE), &check.to_bytes())?;
+        sync_directory(&destination_path)
+    }
 }
 
 /// Checksums of the database bytes a state snapshot depends on, taken with
@@ -101,55 +131,23 @@ struct SnapshotCheck {
 impl SnapshotCheck {
     const LENGTH: usize = 8;
 
+    /// The check of a snapshot of the database at `database_path` made of
+    /// the control region `control_region` and the WAL pointer
+    /// `wal_position`.
     fn compute(
         database_path: &Path,
         config: &Config,
-        control_region_path: &Path,
+        control_region: &[u8],
         wal_position: u64,
     ) -> io::Result<Self> {
-        let main_layout = config.wal_layout(WalKind::Replay);
-        let mut wal = crc32fast::Hasher::new();
-        let mut first_file =
-            File::open(file_path(database_path, &main_layout, 0))?.take(wal_position);
-        let mut buffer = vec![0u8; 1 << 20];
-        let mut read = 0;
-        loop {
-            let n = first_file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            wal.update(&buffer[..n]);
-            read += n as u64;
-        }
-        if read != wal_position {
-            return Err(unsupported(
-                "the first main-WAL file ends before the snapshot's WAL pointer",
-            ));
-        }
-
-        let index_layout = config.wal_layout(WalKind::Index);
-        let mut index = crc32fast::Hasher::new();
-        let mut header = [0u8; CrcFrame::CRC_HEADER_LENGTH];
-        let mut open: Option<(WalFileId, File)> = None;
-        for position in ControlRegion::read_index_positions(control_region_path)? {
-            let file_id = index_layout.locate_file(position.offset());
-            let file = match &mut open {
-                Some((open_id, file)) if *open_id == file_id => file,
-                _ => {
-                    let file = File::open(index_layout.wal_file_name(database_path, file_id))?;
-                    &mut open.insert((file_id, file)).1
-                }
-            };
-            file.seek(SeekFrom::Start(
-                position.offset() - index_layout.file_start(file_id),
-            ))?;
-            file.read_exact(&mut header)?;
-            index.update(&position.offset().to_le_bytes());
-            index.update(&header);
-        }
+        let first_wal_file = File::open(file_path(
+            database_path,
+            &config.wal_layout(WalKind::Replay),
+            0,
+        ))?;
         Ok(Self {
-            wal: wal.finalize(),
-            index: index.finalize(),
+            wal: wal_checksum(first_wal_file, wal_position)?,
+            index: index_checksum(database_path, config, control_region)?,
         })
     }
 
@@ -172,6 +170,55 @@ impl SnapshotCheck {
             index: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
         })
     }
+}
+
+/// [`SnapshotCheck::wal`] of the first main-WAL file, `first_wal_file`, up
+/// to the WAL pointer `wal_position`.
+fn wal_checksum(first_wal_file: File, wal_position: u64) -> io::Result<u32> {
+    let mut hasher = Hasher::new();
+    let mut prefix = first_wal_file.take(wal_position);
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut read = 0;
+    loop {
+        let n = prefix.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        read += n as u64;
+    }
+    if read != wal_position {
+        return Err(unsupported(
+            "the first main-WAL file ends before the snapshot's WAL pointer",
+        ));
+    }
+    Ok(hasher.finalize())
+}
+
+/// [`SnapshotCheck::index`] of the index blobs the control region
+/// `control_region` references, in the database at `database_path`.
+fn index_checksum(database_path: &Path, config: &Config, control_region: &[u8]) -> io::Result<u32> {
+    let index_layout = config.wal_layout(WalKind::Index);
+    let mut hasher = Hasher::new();
+    let mut header = [0u8; CrcFrame::CRC_HEADER_LENGTH];
+    let mut open: Option<(WalFileId, File)> = None;
+    for position in ControlRegion::index_positions(control_region)? {
+        let file_id = index_layout.locate_file(position.offset());
+        let file = match &mut open {
+            Some((open_id, file)) if *open_id == file_id => file,
+            _ => {
+                let file = File::open(index_layout.wal_file_name(database_path, file_id))?;
+                &mut open.insert((file_id, file)).1
+            }
+        };
+        file.seek(SeekFrom::Start(
+            position.offset() - index_layout.file_start(file_id),
+        ))?;
+        file.read_exact(&mut header)?;
+        hasher.update(&position.offset().to_le_bytes());
+        hasher.update(&header);
+    }
+    Ok(hasher.finalize())
 }
 
 /// Fails when a restore into `database_path` was interrupted: the database
@@ -222,7 +269,7 @@ pub fn load(
     let serialized_wal_position = fs::read(&saved_wal_position_path)?;
     let last_wal_position: u64 = bincode::deserialize(&serialized_wal_position)?;
     let saved_check_path = snapshot_path.join(CHECK_FILE);
-    let saved_control_region_path = control_region_path(snapshot_path);
+    let saved_control_region = fs::read(control_region_path(snapshot_path))?;
 
     let lock = DbLock::acquire(&database_path, config.open_lock_retry_timeout)?;
     let main_layout = config.wal_layout(WalKind::Replay);
@@ -236,7 +283,7 @@ pub fn load(
     check_index_files(
         &database_path,
         &config.wal_layout(WalKind::Index),
-        &saved_control_region_path,
+        &saved_control_region,
     )?;
     let saved_check = match fs::read(&saved_check_path) {
         Ok(bytes) => SnapshotCheck::from_bytes(&bytes)?,
@@ -248,7 +295,7 @@ pub fn load(
     let check = SnapshotCheck::compute(
         &database_path,
         &config,
-        &saved_control_region_path,
+        &saved_control_region,
         last_wal_position,
     )?;
     if check.wal != saved_check.wal {
@@ -271,7 +318,7 @@ pub fn load(
     if let Err(err) = install_control_region(
         &database_path,
         &marker,
-        &saved_control_region_path,
+        &saved_control_region,
         &restored_control_region_path,
         &db_control_region_path,
     ) {
@@ -299,7 +346,7 @@ pub fn load(
         fs::remove_dir_all(side_wal_dir)?;
     }
     {
-        let file = fs::OpenOptions::new().write(true).open(&first_wal_file)?;
+        let file = OpenOptions::new().write(true).open(&first_wal_file)?;
         file.set_len(last_wal_position)?;
         file.sync_all()?;
     }
@@ -312,18 +359,18 @@ pub fn load(
     Db::open(&database_path, key_shape, config, metrics)
 }
 
-/// Fails unless every index file the control region at
-/// `saved_control_region_path` needs exists in `database_path`: each file
-/// holding a position it references, and every file from the one holding
-/// the highest such position (from the first file when it references none)
-/// to the last file present, which the index writer resumes through.
+/// Fails unless every index file the control region `saved_control_region`
+/// needs exists in `database_path`: each file holding a position it
+/// references, and every file from the one holding the highest such
+/// position (from the first file when it references none) to the last file
+/// present, which the index writer resumes through.
 fn check_index_files(
     database_path: &Path,
     layout: &WalLayout,
-    saved_control_region_path: &Path,
+    saved_control_region: &[u8],
 ) -> io::Result<()> {
     let present = file_numbers(database_path, layout)?;
-    let referenced: BTreeSet<u64> = ControlRegion::read_index_positions(saved_control_region_path)?
+    let referenced: BTreeSet<u64> = ControlRegion::index_positions(saved_control_region)?
         .into_iter()
         .map(|position| position.offset() / layout.wal_file_size)
         .collect();
@@ -389,17 +436,14 @@ fn side_wal_dirs(database_path: &Path) -> io::Result<Vec<PathBuf>> {
 fn install_control_region(
     database_path: &Path,
     marker: &Path,
-    saved_control_region_path: &Path,
+    saved_control_region: &[u8],
     restored_control_region_path: &Path,
     db_control_region_path: &Path,
 ) -> io::Result<()> {
     File::create(marker)?.sync_all()?;
     sync_directory(database_path)?;
     remove_if_present(restored_control_region_path)?;
-    write_synced(
-        restored_control_region_path,
-        &fs::read(saved_control_region_path)?,
-    )?;
+    write_synced(restored_control_region_path, saved_control_region)?;
     fs::rename(restored_control_region_path, db_control_region_path)
 }
 

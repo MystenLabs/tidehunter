@@ -3186,6 +3186,81 @@ fn test_state_snapshot_restore_refused_after_an_index_blob_was_overwritten() {
     assert_eq!(db.get(ks, &low).unwrap(), Some(vec![1].into()));
 }
 
+/// A state snapshot taken while a write is between taking its WAL position
+/// and reporting it to the WAL tracker waits for that write, so its frame is
+/// in the main WAL before the snapshot's check reads the bytes below the
+/// pointer: the snapshot restores, with the write in it.
+#[test]
+fn test_state_snapshot_waits_for_a_write_that_took_its_position() {
+    use crate::wal::WalFailPointsInner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let db_path = tempdir::TempDir::new("test-state-snapshot-in-flight-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-in-flight").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
+            fp_multi_write_after_allocate: FailPoint::latch_counting(latch, arrivals.clone()),
+            ..Default::default()
+        }));
+        let writer = {
+            let db = db.clone();
+            thread::spawn(move || db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap())
+        };
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        db.wal_writer
+            .fp
+            .0
+            .store(Arc::new(WalFailPointsInner::default()));
+        let snapshot = {
+            let db = db.clone();
+            let snapshot_path = PathBuf::from(snapshot_path.path());
+            thread::spawn(move || db.create_state_snapshot(snapshot_path).unwrap())
+        };
+        // The snapshot waits for the parked write, which goes on after a while.
+        thread::sleep(Duration::from_millis(100));
+        drop(latch_guard);
+        writer.join().unwrap();
+        snapshot.join().unwrap();
+        db.insert(ks, vec![11, 12, 13, 14], vec![15]).unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(
+        db.get(ks, &[6, 7, 8, 9]).unwrap(),
+        Some(vec![10].into()),
+        "the write the snapshot waited for"
+    );
+    assert_eq!(
+        db.get(ks, &[11, 12, 13, 14]).unwrap(),
+        None,
+        "a write after the snapshot"
+    );
+}
+
 #[test]
 fn test_state_snapshot_empty() {
     let db_path = tempdir::TempDir::new("test-state-snapshot-empty-db").unwrap();
@@ -4565,6 +4640,7 @@ fn setup_corrupted_db(
     use crate::wal::WalFailPointsInner;
     db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
         fp_multi_write_before_write_buf: FailPoint::panic_after_n_calls(2),
+        ..Default::default()
     }));
 
     // Create a batch with 3 records

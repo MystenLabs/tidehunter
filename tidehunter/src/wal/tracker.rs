@@ -163,10 +163,15 @@ enum WalTrackerMessage {
     LatchRequest(mpsc::Sender<WalTrackerLatch>),
     /// Release a previously acquired latch, handing it back to the tracker.
     LatchRelease(WalTrackerLatch),
-    /// Wait until every allocation received before this message is processed.
-    /// Answered once `last_processed` reaches the received frontier, like a
-    /// latch request, but nothing is pinned: the external value is untouched.
-    WaitProcessed(mpsc::Sender<()>),
+    /// Wait until every allocation received before this message, and every
+    /// position below `through`, is processed. Answered once
+    /// `last_processed` reaches the higher of the received frontier and
+    /// `through`, like a latch request, but nothing is pinned: the external
+    /// value is untouched.
+    WaitProcessed {
+        through: u64,
+        response: mpsc::Sender<()>,
+    },
     Barrier(#[allow(dead_code)] LatchGuard),
 }
 
@@ -307,8 +312,19 @@ impl WalTracker {
     /// The caller must not hold a `WalGuard`, or the awaited position can
     /// never be processed and the call deadlocks.
     pub fn wait_processed(&self) {
+        self.wait_processed_through(0)
+    }
+
+    /// Like [`Self::wait_processed`], and also blocks until every position
+    /// below `through` is processed, including allocations the tracker has
+    /// not received yet: a writer reports its allocation only once the map
+    /// it writes to exists, so an allocator position can be ahead of the
+    /// received frontier. `through` must be a position the allocator has
+    /// handed out space up to, such as its position at some earlier moment,
+    /// or the call never returns.
+    pub fn wait_processed_through(&self, through: u64) {
         let (response, response_rx) = mpsc::channel();
-        let message = WalTrackerMessage::WaitProcessed(response);
+        let message = WalTrackerMessage::WaitProcessed { through, response };
         let sender = self.sender.as_ref().expect("WalTracker already dropped");
         sender.send(message).ok();
         #[cfg(any(test, feature = "test-utils"))]
@@ -467,11 +483,11 @@ impl WalTrackerThread {
                     self.latches.remove(&(latch.position, latch.id));
                     self.publish();
                 }
-                WalTrackerMessage::WaitProcessed(response) => {
+                WalTrackerMessage::WaitProcessed { through, response } => {
                     // Deferred like a latch request, without a latch: the
                     // reply waits for the received frontier to be processed.
                     // Nothing changes for readers, so it does not publish.
-                    let target = self.state.highest_seen;
+                    let target = self.state.highest_seen.max(through);
                     if self.state.last_processed.as_u64() >= target {
                         response.send(()).ok();
                     } else {

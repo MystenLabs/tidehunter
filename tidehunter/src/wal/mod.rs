@@ -113,6 +113,7 @@ impl WalWriter {
             .map(|w| self.wal.layout.align(w.len() as u64))
             .sum();
         let allocation_result = self.allocator.allocate(len_aligned);
+        self.fp.fp_multi_write_after_allocate();
         if let Some(skip_marker_pos) = allocation_result.need_skip_marker() {
             self.write_skip_marker(skip_marker_pos);
         }
@@ -226,6 +227,13 @@ impl WalWriter {
     /// nothing, unlike [`Self::latch`].
     pub fn wait_processed(&self) {
         self.wal_tracker.wait_processed()
+    }
+
+    /// [`Self::wait_processed`], and also until every position below
+    /// `position`, an earlier value of [`Self::position`], is recorded in the
+    /// in-memory index (see [`WalTracker::wait_processed_through`]).
+    pub fn wait_processed_through(&self, position: u64) {
+        self.wal_tracker.wait_processed_through(position)
     }
 
     /// Test hook: see [`WalTracker::wait_requests_sent`].
@@ -1012,6 +1020,9 @@ pub(crate) struct WalFailPoints(pub(crate) ArcSwap<WalFailPointsInner>);
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WalFailPointsInner {
+    /// Hit by a write after it took its WAL position, before it reports the
+    /// allocation to the tracker.
+    pub fp_multi_write_after_allocate: crate::failpoints::FailPoint,
     pub fp_multi_write_before_write_buf: crate::failpoints::FailPoint,
 }
 
@@ -1024,11 +1035,17 @@ impl Default for WalFailPoints {
 
 #[cfg(not(test))]
 impl WalFailPoints {
+    pub fn fp_multi_write_after_allocate(&self) {}
+
     pub fn fp_multi_write_before_write_buf(&self) {}
 }
 
 #[cfg(test)]
 impl WalFailPoints {
+    pub fn fp_multi_write_after_allocate(&self) {
+        self.0.load().fp_multi_write_after_allocate.fp();
+    }
+
     pub fn fp_multi_write_before_write_buf(&self) {
         self.0.load().fp_multi_write_before_write_buf.fp();
     }

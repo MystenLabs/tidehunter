@@ -24,7 +24,7 @@ use crate::metrics::{Metrics, TimerExt};
 use crate::position_cache::{CacheOutcome, PositionCache};
 use crate::relocation::updates::RelocationUpdates;
 use crate::relocation::{RelocationCommand, RelocationDriver, RelocationStrategy, Relocator};
-use crate::state_snapshot;
+use crate::state_snapshot::{self, PendingSnapshot};
 use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::{LastProcessed, WalFileId, WalPosition};
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
@@ -33,6 +33,7 @@ use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::io::Write;
 use std::iter;
@@ -117,8 +118,9 @@ struct GenerationWals {
 /// first store, which syncs every file: a frame written before the open
 /// may still be only in the page cache.
 ///
-/// A WAL sync or watermark save that fails during a store sets `failed`,
-/// and every later store of this `Db` then fails before it syncs anything.
+/// A WAL sync or watermark save that fails during a store, or the WAL sync
+/// of a state snapshot, sets `failed`, and every later store and snapshot
+/// of this `Db` then fails before it syncs anything.
 /// After a failed fsync Linux may drop the dirty pages and report the next
 /// fsync of the same file as a success, so a retry could store a control
 /// region pointing at bytes that never reached the disk, and the relocation
@@ -134,6 +136,24 @@ struct StoreSync {
     /// Makes the next WAL sync of a store fail, for tests.
     #[cfg(test)]
     fail_next_sync: bool,
+}
+
+impl StoreSync {
+    /// The error a store or snapshot returns once `failed` is set.
+    fn failed_error() -> DbError {
+        DbError::Io(io::Error::other(
+            "an earlier WAL sync or side-WAL watermark save failed; reopen the database",
+        ))
+    }
+
+    /// Fails when a test made the next WAL sync of a store or snapshot fail.
+    fn injected_failure(&mut self) -> DbResult<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_sync) {
+            return Err(DbError::Io(io::Error::other("injected WAL sync failure")));
+        }
+        Ok(())
+    }
 }
 
 /// The files of one side WAL that reclamation has emptied: every record
@@ -448,7 +468,7 @@ impl Db {
         })?;
         let temp_file = shape_file_path.with_extension("yaml.tmp");
         {
-            let mut file = std::fs::File::create(&temp_file)?;
+            let mut file = File::create(&temp_file)?;
             file.write_all(yaml.as_bytes())?;
             file.sync_all()?;
         }
@@ -801,7 +821,7 @@ impl Db {
             // waiting for: create it for the tail scan to start in.
             let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(durable));
             if !watermark_file.exists() {
-                let _: std::fs::File = Wal::open_file(&watermark_file, &layout)?;
+                let _: File = Wal::open_file(&watermark_file, &layout)?;
             }
             let wal = Wal::open(&gen_path, layout, metrics.clone())?;
             // Walk from the durable watermark to find the writer tail. A new
@@ -2299,10 +2319,7 @@ impl Db {
         // msyncs carry no completion guarantee.
         let mut sync = self.store_sync.lock();
         if sync.failed {
-            return Err(DbError::Io(io::Error::other(
-                "a WAL sync or side-WAL watermark save failed during an earlier \
-                 control-region store; reopen the database",
-            )));
+            return Err(StoreSync::failed_error());
         }
         let synced = self.sync_for_store(&mut sync);
         sync.failed = synced.is_err();
@@ -2388,10 +2405,7 @@ impl Db {
     /// (see `rebuild_control_region_from`). Returns the durable watermark of
     /// each side WAL.
     fn sync_for_store(&self, sync: &mut StoreSync) -> DbResult<Vec<u64>> {
-        #[cfg(test)]
-        if std::mem::take(&mut sync.fail_next_sync) {
-            return Err(DbError::Io(io::Error::other("injected WAL sync failure")));
-        }
+        sync.injected_failure()?;
         let index_from = self.index_writer.unlatched_last_processed().as_u64();
         self.sync_wal_for_store(&self.indexes, sync.index_from)?;
         let main_from = self.wal_writer.unlatched_last_processed().as_u64();
@@ -2612,11 +2626,14 @@ impl Db {
     /// end of its first file or relocation reclaimed that file, and while a
     /// side WAL holds records, whose files the snapshot does not save. No
     /// control region is stored while the snapshot is taken, so the saved
-    /// one references no position at or above the saved one. Every frame
-    /// below the saved position is written and synced before the snapshot's
-    /// files are: after a crash the writer resumes at the end of the last
-    /// intact frame, and a restore replays the main WAL up to the saved
-    /// position as the snapshot's own history.
+    /// one references no position at or above the saved one. Every write
+    /// that took its WAL position before the call is in the snapshot: each
+    /// frame below the saved position is written and synced before the
+    /// snapshot's files are. After a crash the writer resumes at the end of
+    /// the last intact frame, and a restore replays the main WAL up to the
+    /// saved position as the snapshot's own history. The sync takes part in
+    /// the control-region stores' failure handling (see `StoreSync`): it is
+    /// refused after a failed one and fails the later ones when it fails.
     pub fn create_state_snapshot(&self, snapshot_path: PathBuf) -> DbResult<()> {
         let guard = self.control_region_store.lock();
         let wal_position = self.wal_writer.position();
@@ -2639,9 +2656,24 @@ impl Db {
         {
             return Err(state_snapshot::unsupported("a side WAL holds records").into());
         }
-        self.wal_writer.wait_processed();
-        let _: u64 = self.wal.fsync_from(0)?;
-        state_snapshot::create(wal_position, guard.path(), &self.config, snapshot_path)
+        // A writer reports its allocation to the tracker only once its map
+        // exists, so wait for the allocator position read above rather than
+        // for what the tracker has received.
+        self.wal_writer.wait_processed_through(wal_position);
+        {
+            let mut sync = self.store_sync.lock();
+            if sync.failed {
+                return Err(StoreSync::failed_error());
+            }
+            let synced = sync
+                .injected_failure()
+                .and_then(|()| Ok(self.wal.fsync_from(0)?));
+            sync.failed = synced.is_err();
+            let _: u64 = synced?;
+        }
+        let pending = PendingSnapshot::capture(guard.path(), &self.config, wal_position)?;
+        drop(guard);
+        Ok(pending.save(snapshot_path)?)
     }
 
     /// Restore the database from a snapshot
@@ -3188,6 +3220,55 @@ mod generation_wal_tests {
             );
         }
         db.force_rebuild_control_region().unwrap();
+    }
+
+    /// A state snapshot takes part in the stores' failure handling: it is
+    /// refused after a store's WAL sync failed, and once its own WAL sync
+    /// failed every later store and snapshot fails too.
+    #[test]
+    fn test_state_snapshot_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_snapshot_after_failed_sync").unwrap();
+        let snapshot = TempDir::new("test_snapshot_after_failed_sync_saved").unwrap();
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(Config::small());
+        for snapshot_fails in [false, true] {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            if snapshot_fails {
+                assert!(
+                    db.create_state_snapshot(snapshot.path().to_path_buf())
+                        .is_err(),
+                    "the snapshot whose WAL sync fails"
+                );
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "a store after the snapshot's failed WAL sync"
+                );
+            } else {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "the store whose WAL sync fails"
+                );
+            }
+            assert!(
+                db.create_state_snapshot(snapshot.path().to_path_buf())
+                    .is_err(),
+                "a snapshot after the failed WAL sync (snapshot_fails = {snapshot_fails})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
     }
 
     #[test]
