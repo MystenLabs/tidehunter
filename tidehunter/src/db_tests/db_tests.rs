@@ -5634,8 +5634,10 @@ fn test_drop_during_snapshot_survives_restart() {
 /// cell. The writer resumes at the end of the valid prefix, so the next write
 /// to that cell lands at an offset below the stored frontier. It is an
 /// acknowledged write and must survive a restart that happens before the
-/// next periodic control region store: with a side WAL configured, replay
-/// skips a record below the frontier of a cell that has levels.
+/// next periodic control region store: in a key space with promoted records,
+/// replay skips a record below the frontier of a cell that has levels. With
+/// a side WAL, `flushed` is that: it is marked as promoted, and a frame in
+/// the side WAL makes the control region record the mark.
 fn write_below_stale_frontier_survives_restart(wal_generations: u8) {
     let dir = tempdir::TempDir::new("test-write-below-stale-frontier").unwrap();
     let mut config = Config::small();
@@ -5663,6 +5665,12 @@ fn write_below_stale_frontier_survives_restart(wal_generations: u8) {
         // The flushed cell: clean, with a level.
         db.insert(flushed, k(1), v(1)).unwrap();
         db.force_rebuild_control_region().unwrap();
+        if wal_generations > 1 {
+            db.ks_context(flushed).mark_promoted();
+            let _: WalGuard = db.generation_writers[0]
+                .write(&PreparedWalWrite::new(&vec![1u8; 16]))
+                .unwrap();
+        }
         // The laggard cell stays dirty and keeps replay_from below the
         // frames that follow.
         db.insert(laggard, k(2), v(2)).unwrap();
