@@ -63,6 +63,8 @@ pub struct Db {
     /// The reclaimed files of each side WAL (indexed by `generation - 1`).
     generation_reclaimed: Vec<Mutex<ReclaimedFiles>>,
     pub(crate) control_region_store: Mutex<ControlRegionStore>,
+    /// What a control-region store syncs; taken under `control_region_store`.
+    store_sync: Mutex<StoreSync>,
     pub(crate) config: Arc<Config>,
     metrics: Arc<Metrics>,
     pub(crate) key_shape: KeyShape,
@@ -100,6 +102,24 @@ struct GenerationWals {
     writers: Vec<WalWriter>,
     paths: Vec<PathBuf>,
     reclaimed: Vec<Mutex<ReclaimedFiles>>,
+    /// The durable watermark each side WAL opened at.
+    watermarks: Vec<u64>,
+}
+
+/// Where a control-region store starts syncing each WAL, and the side-WAL
+/// watermarks last saved (see `Db::rebuild_control_region_from`).
+///
+/// A store syncs a WAL from its `last_processed` at the previous store:
+/// every frame below it was written by then, and that store synced it.
+/// Frames at or above it may have been in flight, so the next store syncs
+/// the files from there on. 0 until the first store, which syncs every
+/// file: a frame written before the open may still be only in the page
+/// cache.
+struct StoreSync {
+    main_from: u64,
+    index_from: u64,
+    side_from: Vec<u64>,
+    saved_watermarks: Vec<u64>,
 }
 
 /// The files of one side WAL that reclamation has emptied: every record
@@ -151,6 +171,7 @@ impl Db {
             writers: generation_writers,
             paths: generation_paths,
             reclaimed: generation_reclaimed,
+            watermarks: generation_watermarks,
         } = Self::open_generation_wals(&path, &config, &metrics, control_region.side_wals())?;
         if registry_dirty {
             // Persisted only after the control region verified the canonical
@@ -263,6 +284,12 @@ impl Db {
             generation_paths,
             generation_reclaimed,
             control_region_store,
+            store_sync: Mutex::new(StoreSync {
+                main_from: 0,
+                index_from: 0,
+                side_from: vec![0; generation_watermarks.len()],
+                saved_watermarks: generation_watermarks,
+            }),
             config,
             metrics: metrics.clone(),
             key_shape,
@@ -699,6 +726,7 @@ impl Db {
         let mut writers = Vec::with_capacity(n - 1);
         let mut paths = Vec::with_capacity(n - 1);
         let mut reclaimed = Vec::with_capacity(n - 1);
+        let mut watermarks = Vec::with_capacity(n - 1);
         for g in 1..n {
             let gen_path = path.join(format!("gen{g:04}"));
             let mut layout = config.wal_layout(WalKind::Replay);
@@ -753,6 +781,7 @@ impl Db {
             wals.push(wal);
             writers.push(writer);
             paths.push(gen_path);
+            watermarks.push(durable);
             reclaimed.push(Mutex::new(ReclaimedFiles {
                 marked: stored_reclaimed.clone(),
                 stored: stored_reclaimed,
@@ -763,6 +792,7 @@ impl Db {
             writers,
             paths,
             reclaimed,
+            watermarks,
         })
     }
 
@@ -2071,33 +2101,46 @@ impl Db {
             // must keep every file the writer might traverse.
             None => Vec::new(),
         };
-        self.indexes.fsync()?;
-        self.wal.fsync()?;
-        // Side WALs also need to be on disk before we persist the control
-        // region — it points into them via gen-encoded `WalPosition`s and
-        // they are not replayed on restart. `fsync_all`, not `fsync`: the
-        // latter covers only the newest file, while a promotion burst can
-        // span several files whose background msyncs carry no completion
-        // guarantee. A crash post-CR-store must not lose any side-WAL byte
-        // the CR references.
-        //
-        // After each sync, persist the generation's durable watermark — the
-        // side allocator's frontier, above every position this control
-        // region can reference. The next open resumes the tail scan from it,
-        // so a torn in-flight frame left below referenced frames by a crash
-        // can never truncate them (see `crate::gen_watermark`). Saved before
-        // `crs.store` so no control region ever references positions above
-        // the persisted watermark.
+        // Everything the control region points at must be on disk before it
+        // is stored: the index blobs, the relocated copies in the main WAL
+        // (replay skips them, and GC deletes their originals right after a
+        // relocation stripe's store) and the side WALs (never replayed).
+        // Each WAL is synced in every file written since the previous store
+        // (see `StoreSync`), not only in its newest one: a relocation stripe
+        // or a promotion burst spans several files, and their background
+        // msyncs carry no completion guarantee.
+        let mut sync = self.store_sync.lock();
+        let index_from = self.index_writer.last_processed().as_u64();
+        self.sync_wal_for_store(&self.indexes, sync.index_from)?;
+        let main_from = self.wal_writer.last_processed().as_u64();
+        self.sync_wal_for_store(&self.wal, sync.main_from)?;
+        // After each side-WAL sync, persist the generation's durable
+        // watermark — the side allocator's frontier, above every position
+        // this control region can reference. The next open resumes the tail
+        // scan from it, so a torn in-flight frame left below referenced
+        // frames by a crash can never truncate them (see
+        // `crate::gen_watermark`). Saved before `crs.store` so no control
+        // region ever references positions above the persisted watermark,
+        // and skipped when the saved one is current.
         let mut watermarks = Vec::with_capacity(self.generation_wals.len());
         for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
+            let writer = &self.generation_writers[idx];
+            let side_from = writer.last_processed().as_u64();
             // Not above the start of a file the mapper has not created yet:
             // nothing the snapshot points at is in it, and a reopen then
             // finds every file holding an offset below the watermark.
-            let durable = gen_wal.within_created_files(self.generation_writers[idx].position());
-            gen_wal.fsync_all()?;
-            gen_watermark::save(&self.generation_paths[idx], durable)?;
+            let durable = gen_wal.within_created_files(writer.position());
+            self.sync_wal_for_store(gen_wal, sync.side_from[idx])?;
+            if durable != sync.saved_watermarks[idx] {
+                gen_watermark::save(&self.generation_paths[idx], durable)?;
+                sync.saved_watermarks[idx] = durable;
+            }
+            sync.side_from[idx] = side_from;
             watermarks.push(durable);
         }
+        sync.index_from = index_from;
+        sync.main_from = main_from;
+        drop(sync);
         // Read after the snapshot, like the watermarks: a key space is
         // marked before its first copy is written, and the snapshot took
         // each cell's lock after any blob pointing at a copy was installed.
@@ -2170,6 +2213,17 @@ impl Db {
     /// Whether `file` of the side WAL at `idx` was marked as reclaimed.
     pub(crate) fn side_wal_file_reclaimed(&self, idx: usize, file: WalFileId) -> bool {
         self.generation_reclaimed[idx].lock().marked.contains(&file)
+    }
+
+    /// Syncs every file of `wal` holding an offset at or above `from`, for a
+    /// control-region store (see `StoreSync`).
+    fn sync_wal_for_store(&self, wal: &Wal, from: u64) -> DbResult<()> {
+        let synced = wal.fsync_from(from)?;
+        self.metrics
+            .control_region_synced_files
+            .with_label_values(&[wal.layout().label.as_str()])
+            .inc_by(synced);
+        Ok(())
     }
 
     /// Deletes the side-WAL files a stored control region lists as

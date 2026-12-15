@@ -528,26 +528,22 @@ impl Wal {
         Ok(iterator.into_writer(None))
     }
 
-    /// Ensure the file is written to disk (blocking call).
+    /// Ensure every live file holding an offset at or above `position` is
+    /// written to disk (blocking call); with 0, every live file.
     ///
-    /// Covers only the newest file; frames in older files are msync'd by the
-    /// background `WalSyncer` with no completion guarantee. Sufficient for
-    /// WALs whose contents are re-derived by replay; use [`Self::fsync_all`]
-    /// when persisted references into the whole WAL must survive a crash.
-    pub fn fsync(&self) -> io::Result<()> {
-        self.files.load().current_file().sync_all()
-    }
-
-    /// Ensure every live file of this WAL is written to disk (blocking call).
-    ///
-    /// Needed before persisting a control region that references positions
-    /// anywhere in a side WAL: side WALs are not replayed on restart, so the
-    /// control region is the only recovery path for those bytes.
-    pub fn fsync_all(&self) -> io::Result<()> {
-        for file in self.files.load().all_files() {
+    /// Frames are msync'd by the background `WalSyncer` with no completion
+    /// guarantee, so a caller that persists references to frames written
+    /// since some position syncs from there: a frame can be in any file
+    /// written since, not only in the newest one. Returns how many files it
+    /// synced.
+    pub fn fsync_from(&self, position: u64) -> io::Result<u64> {
+        let first = self.layout.locate_file(position);
+        let mut synced = 0;
+        for (_, file) in self.files.load().files.range(first..) {
             file.sync_all()?;
+            synced += 1;
         }
-        Ok(())
+        Ok(synced)
     }
 
     /// `position`, or the start of the file it is in when this WAL has not

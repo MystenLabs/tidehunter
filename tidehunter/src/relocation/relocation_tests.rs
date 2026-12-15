@@ -4941,3 +4941,87 @@ fn test_removed_key_stays_removed_after_floor_passes_tombstone() {
 fn test_removed_key_stays_removed_after_floor_passes_tombstone_relocation_flush() {
     removed_key_stays_removed_after_floor_passes_tombstone(true);
 }
+
+/// A control-region store syncs each WAL in every file written since the
+/// previous store, not only in its newest one, and not in the files below
+/// (the first store after an open syncs every file). A side-WAL watermark
+/// that did not move is not saved again.
+#[test]
+fn test_store_syncs_the_wal_files_written_since_the_previous_store() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir::TempDir::new("test_store_syncs_files").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let metrics = Metrics::new();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let synced = |wal: &str| {
+        metrics
+            .control_region_synced_files
+            .with_label_values(&[wal])
+            .get()
+    };
+    let main = config.wal_layout(WalKind::Replay).label;
+    let side = "gen0001";
+    let durable_file = dir.path().join(side).join("durable");
+    let durable_inode = || std::fs::metadata(&durable_file).unwrap().ino();
+    let inode = durable_inode();
+
+    db.force_rebuild_control_region().unwrap();
+    assert_eq!(
+        synced(&main),
+        db.wal.file_ids().len() as u64,
+        "the first store after an open syncs every main-WAL file"
+    );
+    assert_eq!(
+        synced(side),
+        db.generation_wals[0].file_ids().len() as u64,
+        "and every side-WAL file"
+    );
+    assert!(synced(side) > 1, "the side WAL must span files");
+    assert_eq!(
+        durable_inode(),
+        inode,
+        "an unchanged watermark must not be saved again"
+    );
+
+    // Writes spanning three more main-WAL files.
+    let ks = db.ks("k");
+    let file_of = |position: u64| position / config.wal_file_size;
+    let start_file = file_of(db.wal_writer.position());
+    let mut key = 5000u64;
+    while file_of(db.wal_writer.position()) < start_file + 3 {
+        db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        key += 1;
+    }
+    let end_file = file_of(db.wal_writer.position());
+    assert!(
+        db.wal
+            .file_ids()
+            .iter()
+            .any(|file| file_of(db.wal.layout().file_start(*file)) < start_file),
+        "main-WAL files below the writes must exist"
+    );
+    let (main_before, side_before) = (synced(&main), synced(side));
+    db.force_rebuild_control_region().unwrap();
+    let main_synced = synced(&main) - main_before;
+    assert!(
+        main_synced > end_file - start_file && main_synced <= end_file - start_file + 2,
+        "the store must sync the main-WAL files {start_file}..={end_file} written since the \
+         previous one (and at most the file ahead), synced {main_synced}"
+    );
+    let side_synced = synced(side) - side_before;
+    assert!(
+        side_synced <= 2 && side_synced < side_before,
+        "only the side-WAL file at its frontier (and at most the file ahead), synced \
+         {side_synced} of {side_before}"
+    );
+    assert_eq!(durable_inode(), inode);
+    db.wait_for_background_threads_to_finish();
+}

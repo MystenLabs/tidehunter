@@ -64,17 +64,12 @@ impl WalFiles {
             .expect("WalFiles is never empty")
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn current_file(&self) -> &Arc<File> {
         self.files
             .values()
             .next_back()
             .expect("unable to find current WAL file")
-    }
-
-    /// All live files, oldest first.
-    pub(crate) fn all_files(&self) -> impl Iterator<Item = &Arc<File>> {
-        self.files.values()
     }
 
     pub(crate) fn get_checked(&self, id: WalFileId) -> Option<&Arc<File>> {

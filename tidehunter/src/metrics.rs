@@ -318,6 +318,9 @@ pub struct Metrics {
     pub side_wal_compacted_bytes: MetricIntCounter,
     /// Side-WAL files deleted after reclamation.
     pub side_wal_reclaimed_files: MetricIntCounter,
+    /// Files of each WAL (`wal` label) control-region stores synced: the
+    /// files written since the previous store.
+    pub control_region_synced_files: MetricIntCounterVec,
     pub gc_position: MetricIntGaugeVec,
     pub relocation_kept: MetricIntCounterVec,
     /// Records a WAL-based relocation pass copied that were themselves the
@@ -651,6 +654,12 @@ impl Metrics {
             side_wal_file_bytes: gauge_vec!("side_wal_file_bytes", &["wal"], registry, enabled),
             side_wal_compacted_bytes: counter!("side_wal_compacted_bytes", registry, enabled),
             side_wal_reclaimed_files: counter!("side_wal_reclaimed_files", registry, enabled),
+            control_region_synced_files: counter_vec!(
+                "control_region_synced_files",
+                &["wal"],
+                registry,
+                enabled
+            ),
             gc_position: gauge_vec!("gc_position", &["kind"], registry, enabled),
             relocation_kept: counter_vec!("relocation_kept", &["ks"], registry, enabled),
             relocation_recopied: counter_vec!("relocation_recopied", &["ks"], registry, enabled),
