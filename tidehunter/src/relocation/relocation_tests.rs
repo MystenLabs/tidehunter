@@ -5164,3 +5164,27 @@ fn test_read_racing_side_wal_reclamation_finds_the_copy() {
     assert_ne!(looked_up_position(&db, key), original);
     db.wait_for_background_threads_to_finish();
 }
+
+// A state snapshot saves the control region but not the side WALs it points
+// into, so it is refused while a side WAL holds records.
+#[test]
+fn test_state_snapshot_refused_with_side_wal_records() {
+    let dir = tempdir::TempDir::new("test_state_snapshot_side_wal").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test_state_snapshot_side_wal_saved").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    match db.create_state_snapshot(snapshot_path.path().to_path_buf()) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}")
+        }
+        other => panic!("the state snapshot must be refused, got {other:?}"),
+    }
+    db.wait_for_background_threads_to_finish();
+}

@@ -2651,6 +2651,128 @@ fn test_state_snapshot() {
     assert_eq!(Some(value_6.into()), db.get(ks, &key_6).unwrap());
 }
 
+/// Asserts that `result` is the `Unsupported` error of a state snapshot or
+/// restore that cannot work.
+fn assert_state_snapshot_unsupported<T>(result: DbResult<T>) {
+    match result {
+        Err(DbError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}"),
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the state snapshot must be refused"),
+    }
+}
+
+/// Writes 64 KB values to `ks` from key `*next` on until the main WAL's
+/// writer is in its `file`-th file.
+fn write_into_wal_file(db: &Db, ks: KeySpace, next: &mut u32, file: u64) {
+    while db.wal_writer.position() < file * db.wal.wal_file_size() {
+        db.insert(ks, next.to_be_bytes().to_vec(), vec![1u8; 64 * 1024])
+            .unwrap();
+        *next += 1;
+    }
+}
+
+// A restore rewinds the main WAL within its first file, so a snapshot of a
+// main WAL past it is refused.
+#[test]
+fn test_state_snapshot_refused_past_the_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-past-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-past-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let db = Db::open(
+        db_path.path(),
+        KeyShape::new_single(4, 16, KeyType::uniform(16)),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    write_into_wal_file(&db, ks, &mut 0, 1);
+    assert_state_snapshot_unsupported(
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path())),
+    );
+    assert!(!snapshot_path.path().join(CONTROL_REGION_FILE).exists());
+}
+
+// The records written after the snapshot can reach later main-WAL files; the
+// restore deletes them with the rest of the WAL past the snapshot.
+#[test]
+fn test_state_snapshot_restore_deletes_later_wal_files() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-later-files-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-later-files").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    let later_file = db_path.path().join("wal_0000000000000001");
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        let mut next = 1000;
+        write_into_wal_file(&db, ks, &mut next, 1);
+        db.rebuild_control_region().unwrap();
+        assert!(later_file.exists());
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert!(!later_file.exists());
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &1000u32.to_be_bytes()).unwrap(), None);
+}
+
+// A restore into a database whose first main-WAL file is gone is refused
+// before the control region is replaced, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_without_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-no-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-no-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        db.insert(db.single_ks(), vec![1, 2, 3, 4], vec![5])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    std::fs::remove_file(db_path.path().join("wal_0000000000000000")).unwrap();
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+}
+
 #[test]
 fn test_state_snapshot_empty() {
     let db_path = tempdir::TempDir::new("test-state-snapshot-empty-db").unwrap();
