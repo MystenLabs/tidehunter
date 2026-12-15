@@ -2188,9 +2188,14 @@ impl Db {
             if files.is_empty() {
                 continue;
             }
-            self.generation_writers[idx].delete_files(files)?;
-            let present_now = wal.file_ids().len();
-            deleted += (present.len() - present_now) as u64;
+            self.generation_writers[idx].delete_files(files.clone())?;
+            // Counted by id: the mapper can create a file meanwhile, and
+            // file ids are never reused.
+            let present_now: BTreeSet<WalFileId> = wal.file_ids().into_iter().collect();
+            deleted += files
+                .iter()
+                .filter(|file| !present_now.contains(file))
+                .count() as u64;
         }
         self.metrics.side_wal_reclaimed_files.inc_by(deleted);
         Ok(deleted)
