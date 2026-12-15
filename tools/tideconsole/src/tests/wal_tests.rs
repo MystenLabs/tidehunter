@@ -264,3 +264,82 @@ fn test_load_index_returns_entries() {
     let payload_len: i64 = first["payload_len"].clone().cast::<i64>();
     assert!(payload_len >= 0, "payload_len should be non-negative");
 }
+
+/// A record relocation promoted to a side WAL is reported with its
+/// generation and its offset within that WAL, not as the generation-flagged
+/// offset the index stores.
+#[test]
+fn test_load_index_decodes_promoted_positions() {
+    use tidehunter::RelocationStrategy;
+    use tidehunter::key_shape::KeySpaceConfig;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    std::fs::create_dir_all(&path).unwrap();
+
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    let key_shape = builder.build();
+    let mut config = Config::small();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    let wal_file_size = config.wal_file_size;
+    let db = Db::open(&path, key_shape, Arc::new(config), Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    // Over two WAL files of records.
+    for key in 0..400u64 {
+        db.insert(ks, key.to_be_bytes().to_vec(), vec![7u8; 12 * 1000])
+            .unwrap();
+    }
+    // A pass relocates up to the frontier it starts with, which needs a
+    // record above it to find.
+    let checkpoint = db.checkpoint();
+    db.insert(ks, u64::MAX.to_be_bytes().to_vec(), vec![7u8; 8])
+        .unwrap();
+    db.start_blocking_relocation_with_strategy(RelocationStrategy::WalBased);
+    drop(checkpoint);
+    db.force_rebuild_control_region().unwrap();
+    db.wait_for_background_threads_to_finish();
+
+    let ctx = Arc::new(Mutex::new(ConsoleContext {
+        print_fn: Arc::new(|_| {}),
+    }));
+    let engine = create_engine(ctx);
+    let mut scope = Scope::new();
+    let db_path = path.display().to_string();
+    let _: Dynamic = engine
+        .eval_with_scope::<Dynamic>(&mut scope, &format!("let db = open(\"{db_path}\")"))
+        .unwrap();
+    let script = r#"
+        let promoted = [];
+        for ks in db.load_cr().keyspaces {
+            for c in ks.cells {
+                for level in c.levels {
+                    for entry in db.load_index(level.offset) {
+                        if entry.generation != 0 {
+                            promoted.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        promoted
+    "#;
+    let promoted: Array = engine.eval_with_scope(&mut scope, script).unwrap();
+    assert!(!promoted.is_empty(), "the pass must promote records");
+    for entry in promoted {
+        let entry = entry.cast::<rhai::Map>();
+        assert_eq!(entry["generation"].clone().cast::<i64>(), 1);
+        let offset = entry["wal_position"].clone().cast::<i64>();
+        assert!(
+            (0..2 * wal_file_size as i64).contains(&offset),
+            "offset {offset} within the side WAL"
+        );
+    }
+}

@@ -3,12 +3,12 @@ use super::{DbHandle, Entry, from_wal_entry};
 use rhai::{Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext};
 use std::collections::BTreeMap;
 use std::path::Path;
-use tidehunter::WalKind;
 use tidehunter::config::Config;
 use tidehunter::key_shape::KeySpace;
 use tidehunter::test_utils::{
     IndexFormat, Metrics, Wal, WalEntry, WalError, list_wal_files_with_sizes,
 };
+use tidehunter::{WalKind, WalPosition};
 
 // ---------------------------------------------------------------------------
 // WAL walking helper (shared by walk_wal and wal_stats)
@@ -361,7 +361,11 @@ pub(crate) fn register(engine: &mut Engine) {
     // key→data-WAL-position mapping stored in that on-disk index.
     //
     // Returns an array of maps:
-    //   [ { "key": "<hex>", "wal_position": <i64> }, ... ]
+    //   [ { "key": "<hex>", "generation": <i64>, "wal_position": <i64>,
+    //       "payload_len": <i64> }, ... ]
+    // `generation` is the WAL the record is in: 0 for the main WAL, N for the
+    // side WAL in `genNNNN/` that relocation promoted it to. `wal_position`
+    // is its offset within that WAL.
     //
     // Useful for verifying whether a specific write is reflected in the on-disk index
     // without doing a full WAL replay.
@@ -429,10 +433,10 @@ pub(crate) fn register(engine: &mut Engine) {
                 .map(|(key, wal_pos)| {
                     let mut m = Map::new();
                     m.insert("key".into(), Dynamic::from(hex::encode(&key)));
-                    m.insert(
-                        "wal_position".into(),
-                        Dynamic::from(wal_pos.offset() as i64),
-                    );
+                    let (generation, offset) =
+                        WalPosition::decode_offset(wal_pos.offset(), config.generation_bits());
+                    m.insert("generation".into(), Dynamic::from(generation as i64));
+                    m.insert("wal_position".into(), Dynamic::from(offset as i64));
                     m.insert(
                         "payload_len".into(),
                         Dynamic::from(wal_pos.payload_len() as i64),
