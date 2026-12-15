@@ -6,10 +6,19 @@ use std::path::{Path, PathBuf};
 
 pub const RELOCATION_FILE: &str = "rel";
 
+/// The progress of an index-based relocation run.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct WatermarkData {
+    /// The cell a resumed run starts at; `None` once a run completed. Saved
+    /// only after a control region listing the copies of every cell before
+    /// it was stored.
     pub next_to_process: Option<CellReference>,
+    /// The highest main-WAL position of a record the run visited.
     pub highest_wal_position: u64,
+    /// The highest main-WAL position the run's garbage collection may reach:
+    /// the WAL frontier the run started with, lowered to the lowest record a
+    /// `Decision::StopRelocation` left in place. A resumed run keeps it, as
+    /// the cells before its cursor were relocated only up to it.
     pub upper_limit: u64,
     pub target_position: Option<u64>,
 }

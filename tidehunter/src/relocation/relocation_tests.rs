@@ -5602,3 +5602,238 @@ fn test_wal_relocation_after_restart_reclaims_whole_prefix() {
         db.wait_for_background_threads_to_finish();
     }
 }
+
+/// An index-based run saves its cursor only after a control region lists the
+/// copies of the cells before it, and a run resumed from the cursor reclaims
+/// the WAL only up to the bound the cursor was saved with. After a crash
+/// right after a save, a reopen and a resumed run, a key of a cell the first
+/// run relocated keeps its copy, and a key written to that cell after the
+/// crash, above the first run's frontier, survives the resumed run's
+/// garbage collection.
+#[test]
+fn test_index_based_run_resumed_after_a_crash_keeps_every_record() {
+    let dir = tempdir::TempDir::new("test_index_based_resume").unwrap();
+    let crashed = tempdir::TempDir::new("test_index_based_resume_crashed").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    // More cells than a run processes between two cursor saves.
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("k", 8, 1024, KeyType::uniform(128));
+    ksb.add_key_space("pad", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |tag: u8| vec![tag; 12 * 1000];
+    // Keys 0 and 1 are in the first cell of `k`, the last two keys in its
+    // last cell, after the first cursor save.
+    let first_cell_key = 0u64;
+    let written_after_crash = 1u64;
+    let pad = |db: &Db, files: u64| {
+        let pad = db.ks("pad");
+        let end = db.wal_writer.position() + files * config.wal_file_size;
+        let mut key = db.wal_writer.position();
+        while db.wal_writer.position() < end {
+            db.insert(pad, key.to_be_bytes().to_vec(), value(9))
+                .unwrap();
+            key += 1;
+        }
+    };
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        db.insert(ks, first_cell_key.to_be_bytes().to_vec(), value(1))
+            .unwrap();
+        pad(&db, 2);
+        db.insert(ks, u64::MAX.to_be_bytes().to_vec(), value(2))
+            .unwrap();
+        db.wal_writer.wal_tracker_barrier();
+        db.rebuild_control_region().unwrap();
+        // The second save is the first one after cells were processed.
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_index_relocation_after_cursor_save =
+            FailPoint::latch_counting_from(1, latch, arrivals.clone());
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "the run did not save its cursor after processing cells"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        copy_dir(dir.path(), crashed.path());
+        drop(latch_guard);
+        relocation.join().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(crashed.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    db.insert(ks, written_after_crash.to_be_bytes().to_vec(), value(3))
+        .unwrap();
+    pad(&db, 2);
+    db.insert(ks, (u64::MAX - 1).to_be_bytes().to_vec(), value(4))
+        .unwrap();
+    pad(&db, 1);
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    let min_before = db.wal.min_wal_position();
+    db.start_blocking_relocation();
+    assert!(
+        db.wal.min_wal_position() > min_before,
+        "the resumed run must reclaim some of the WAL"
+    );
+    for (key, tag) in [
+        (first_cell_key, 1),
+        (written_after_crash, 3),
+        (u64::MAX, 2),
+        (u64::MAX - 1, 4),
+    ] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key}"
+        );
+    }
+    db.wait_for_background_threads_to_finish();
+}
+
+/// When the filter stops an index-based run in one cell, the rest of that
+/// cell stays where it is, and the run's garbage collection stops below the
+/// lowest of those records while another cell raises the run's highest
+/// position past them.
+#[test]
+fn test_index_based_stop_relocation_keeps_the_rest_of_the_cell() {
+    let dir = tempdir::TempDir::new("test_index_based_stop").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    let mut ksb = KeyShapeBuilder::new();
+    let stop_from_1000 = KeySpaceConfig::new().with_relocation_filter(|key, _| {
+        if u64::from_be_bytes(key.try_into().unwrap()) >= 1000 {
+            Decision::StopRelocation
+        } else {
+            Decision::Keep
+        }
+    });
+    ksb.add_key_space_config("a", 8, 1, KeyType::uniform(1), stop_from_1000);
+    ksb.add_key_space("b", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |key: u64| vec![(key % 251) as u8; 4000];
+    let db = Db::open(dir.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let (a, b) = (db.ks("a"), db.ks("b"));
+    // `a`'s records, all of which stop the run, lie between two runs of
+    // `b`'s, each a couple of WAL files long.
+    for (ks, keys) in [(b, 0..1000u64), (a, 1000..2000), (b, 1000..2000)] {
+        for key in keys {
+            db.insert(ks, key.to_be_bytes().to_vec(), value(key))
+                .unwrap();
+        }
+    }
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    db.start_blocking_relocation();
+    assert!(
+        db.wal.min_wal_position() > 0,
+        "the run must reclaim the WAL below the records it left in place"
+    );
+    for (name, ks, keys) in [("a", a, 1000..2000u64), ("b", b, 0..2000)] {
+        for key in keys {
+            assert_eq!(
+                db.get(ks, &key.to_be_bytes()).unwrap(),
+                Some(value(key).into()),
+                "{name}:{key}"
+            );
+        }
+    }
+    db.wait_for_background_threads_to_finish();
+}
+
+/// A cancelled index-based run reclaims nothing: the cells it did not visit
+/// may hold records anywhere below its frontier. It saves its cursor, and the
+/// next run resumes there and reclaims the WAL.
+#[test]
+fn test_cancelled_index_based_run_reclaims_nothing() {
+    let dir = tempdir::TempDir::new("test_index_based_cancel").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    // Enough cells for the run to check for a cancel after starting.
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("k", 8, 64, KeyType::uniform(32));
+    ksb.add_key_space("pad", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |tag: u8| vec![tag; 12 * 1000];
+    let db = Db::open(dir.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let (ks, pad) = (db.ks("k"), db.ks("pad"));
+    // The last cell's record lies below the first cell's, with whole files
+    // between them.
+    db.insert(ks, u64::MAX.to_be_bytes().to_vec(), value(1))
+        .unwrap();
+    let mut key = 0u64;
+    while db.wal_writer.position() < 3 * config.wal_file_size {
+        db.insert(pad, key.to_be_bytes().to_vec(), value(9))
+            .unwrap();
+        key += 1;
+    }
+    db.insert(ks, 0u64.to_be_bytes().to_vec(), value(2))
+        .unwrap();
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    // Park the run at its first cursor save, before it processed a cell,
+    // and cancel it there: it sees the cancel at its next check.
+    let (latch, latch_guard) = Latch::new();
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    db.large_table
+        .fp
+        .0
+        .write()
+        .fp_index_relocation_after_cursor_save = FailPoint::latch_counting(latch, arrivals.clone());
+    let relocation = {
+        let db = db.clone();
+        thread::spawn(move || db.start_blocking_relocation())
+    };
+    while arrivals.load(Ordering::SeqCst) == 0 {
+        assert!(!relocation.is_finished(), "the run must save its cursor");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let cancelled = db.cancel_relocation();
+    drop(latch_guard);
+    cancelled.recv().unwrap();
+    relocation.join().unwrap();
+    assert_eq!(db.wal.min_wal_position(), 0, "the cancelled run");
+    let cursor = RelocationWatermarks::read_or_create(dir.path())
+        .unwrap()
+        .data
+        .next_to_process;
+    assert!(cursor.is_some(), "the cancelled run must save its cursor");
+    for (key, tag) in [(u64::MAX, 1), (0, 2)] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key} after the cancelled run"
+        );
+    }
+    db.start_blocking_relocation();
+    assert!(db.wal.min_wal_position() > 0, "the resumed run");
+    for (key, tag) in [(u64::MAX, 1), (0, 2)] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key} after the resumed run"
+        );
+    }
+    db.wait_for_background_threads_to_finish();
+}

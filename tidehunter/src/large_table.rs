@@ -3385,6 +3385,8 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a WAL-based relocation run after each stripe has stored its
     /// control region and reclaimed the WAL below its end.
     pub fp_relocation_after_stripe: crate::failpoints::FailPoint,
+    /// Hit by an index-based relocation run after it saved its cursor.
+    pub fp_index_relocation_after_cursor_save: crate::failpoints::FailPoint,
     /// Hit by a relocation flush between the flush work, which runs outside
     /// the row lock, and its completion.
     pub fp_relocation_flush_before_completion: crate::failpoints::FailPoint,
@@ -3416,6 +3418,8 @@ impl LargeTableFailPoints {
     pub fn fp_drop_cells_before_lock(&self) {}
 
     pub fn fp_relocation_after_stripe(&self) {}
+
+    pub fn fp_index_relocation_after_cursor_save(&self) {}
 
     pub fn fp_relocation_flush_before_completion(&self) {}
 
@@ -3457,6 +3461,10 @@ impl LargeTableFailPoints {
 
     pub fn fp_relocation_after_stripe(&self) {
         self.0.read().fp_relocation_after_stripe.fp();
+    }
+
+    pub fn fp_index_relocation_after_cursor_save(&self) {
+        self.0.read().fp_index_relocation_after_cursor_save.fp();
     }
 
     pub fn fp_relocation_flush_before_completion(&self) {

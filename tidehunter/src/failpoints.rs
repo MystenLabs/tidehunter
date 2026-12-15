@@ -48,6 +48,19 @@ impl FailPoint {
         Self { fp }
     }
 
+    /// Like [`Self::latch_counting`] for the calls from the `n`-th on,
+    /// counting from 0; the earlier ones pass.
+    pub fn latch_counting_from(n: usize, latch: Latch, arrivals: Arc<AtomicUsize>) -> Self {
+        let calls = AtomicUsize::new(0);
+        let fp = Box::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) >= n {
+                let _: usize = arrivals.fetch_add(1, Ordering::SeqCst);
+                latch.latch();
+            }
+        });
+        Self { fp }
+    }
+
     /// Failpoint that panics after being called N times
     pub fn panic_after_n_calls(n: usize) -> Self {
         let counter = AtomicUsize::new(0);

@@ -190,6 +190,9 @@ impl<F> RelocationFilter for F where F: Fn(&[u8], &[u8]) -> Decision + Send + Sy
 struct CellProcessingContext {
     batch: RelocatedWriteBatch,
     highest_wal_position: WalPosition,
+    /// The lowest main-WAL position of the records a
+    /// `Decision::StopRelocation` left in place, if the filter stopped.
+    lowest_left_in_place: Option<u64>,
     entries_removed: u64,
     entries_kept: u64,
 }
@@ -199,6 +202,7 @@ impl CellProcessingContext {
         Self {
             batch,
             highest_wal_position: WalPosition::new(0, 0),
+            lowest_left_in_place: None,
             entries_removed: 0,
             entries_kept: 0,
         }
@@ -267,16 +271,30 @@ impl RelocationDriver {
         }
     }
 
-    fn save_progress(
+    /// Saves the cursor of an index-based run, `watermarks`, from which a
+    /// later run resumes without revisiting the cells before it. When the
+    /// run re-pointed cells since the last save (`cells_processed`), a
+    /// control region listing their new blobs is stored first: after a
+    /// crash a reopen from an older one would point those cells at the
+    /// originals, and the resumed run's garbage collection deletes them.
+    fn save_cursor(
         &mut self,
         db: &Db,
         watermarks: &RelocationWatermarks,
-        watermark_only: bool,
+        cells_processed: bool,
     ) -> DbResult<()> {
-        watermarks.save()?;
-        if watermark_only {
-            return Ok(());
+        if cells_processed {
+            let _: u64 = db.rebuild_control_region()?;
         }
+        watermarks.save()?;
+        db.large_table.fp.fp_index_relocation_after_cursor_save();
+        Ok(())
+    }
+
+    /// Saves the progress of a completed index-based run and reclaims the
+    /// main WAL below its garbage-collection bound.
+    fn save_progress(&mut self, db: &Db, watermarks: &RelocationWatermarks) -> DbResult<()> {
+        watermarks.save()?;
 
         // The pass re-pointed cells at copies through relocation flushes, so
         // only their new blobs reach the copies: replay skips relocated
@@ -322,11 +340,18 @@ impl RelocationDriver {
         let should_restart = watermarks.data.next_to_process.is_none()
             || watermarks.data.target_position != target_position;
 
-        // Get starting cell reference from saved progress or restart
-        let mut current_cell_ref = if should_restart {
-            CellReference::first(&db, KeySpace::first())
+        // Get starting cell reference from saved progress or restart. A
+        // resumed run keeps the saved garbage-collection bound: the cells
+        // before its cursor were relocated only up to it, and a record
+        // written to them since lies above it.
+        let (mut current_cell_ref, mut highest_wal_position, mut gc_limit) = if should_restart {
+            (CellReference::first(&db, KeySpace::first()), 0, upper_limit)
         } else {
-            watermarks.data.next_to_process.clone()
+            (
+                watermarks.data.next_to_process.clone(),
+                watermarks.data.highest_wal_position,
+                watermarks.data.upper_limit.min(upper_limit),
+            )
         };
         // A saved watermark may point into a keyspace destroyed since it was
         // written; its cells no longer exist, so re-anchor to the next live
@@ -340,13 +365,16 @@ impl RelocationDriver {
         }
 
         let mut cells_processed = 0;
-        let mut highest_wal_position = 0u64;
+        let mut cells_since_save = 0;
+        let mut cancelled = false;
         let mut current_ks_id = None;
 
         while let Some(cell_ref) = current_cell_ref.take() {
             // Check for cancellation periodically
             if cells_processed % Self::NUM_ITERATIONS_IN_BATCH == 0 {
                 if self.should_cancel_relocation() {
+                    current_cell_ref = Some(cell_ref);
+                    cancelled = true;
                     break;
                 }
                 // Save progress periodically
@@ -354,11 +382,11 @@ impl RelocationDriver {
                     watermarks.set(
                         Some(cell_ref.clone()),
                         highest_wal_position,
-                        upper_limit,
+                        gc_limit,
                         target_position,
                     );
-                    self.save_progress(&db, &watermarks, true)?;
-                    // Save watermark only
+                    self.save_cursor(&db, &watermarks, cells_since_save > 0)?;
+                    cells_since_save = 0;
                 }
             }
 
@@ -381,6 +409,11 @@ impl RelocationDriver {
             if context.highest_wal_position.offset() > highest_wal_position {
                 highest_wal_position = context.highest_wal_position.offset();
             }
+            // The records the filter stopped at stay where they are, so the
+            // garbage collection must not reach them.
+            if let Some(lowest) = context.lowest_left_in_place {
+                gc_limit = gc_limit.min(lowest);
+            }
 
             // Relocate entries if any were marked for keeping
             let keyspace_desc = &db.ks_context(cell_ref.keyspace).ks_config;
@@ -400,19 +433,25 @@ impl RelocationDriver {
                 .inc();
 
             cells_processed += 1;
+            cells_since_save += 1;
 
             // Get next cell reference
             current_cell_ref = cell_ref.next(&db);
         }
 
-        // Save final progress with upper_limit and highest WAL position
         watermarks.set(
             current_cell_ref.clone(),
             highest_wal_position,
-            upper_limit,
+            gc_limit,
             target_position,
         );
-        self.save_progress(&db, &watermarks, false)?;
+        if cancelled {
+            // The cells from the cursor on were not visited, and may hold
+            // records anywhere below the bound: the run that resumes there
+            // reclaims the WAL.
+            return self.save_cursor(&db, &watermarks, cells_since_save > 0);
+        }
+        self.save_progress(&db, &watermarks)?;
         Ok(())
     }
 
@@ -861,7 +900,8 @@ impl RelocationDriver {
         // (see the WAL-based path for why). `get_index_for_cell` already returns
         // the as-of view; the loop below skips any on-disk entry still at >= the
         // cutoff.
-        for (reduced_key, position) in index.iter(ks_context) {
+        let mut entries = index.iter(ks_context);
+        while let Some((reduced_key, position)) = entries.next() {
             if position.offset() >= effective_limit {
                 continue;
             }
@@ -895,6 +935,14 @@ impl RelocationDriver {
                     removed_count += 1;
                 }
                 Decision::StopRelocation => {
+                    // This record and the rest of the cell stay where they
+                    // are: the run's garbage collection stops below the
+                    // lowest of them.
+                    let lowest = entries
+                        .map(|(_, position)| position.offset())
+                        .filter(|offset| *offset < effective_limit)
+                        .fold(position.offset(), u64::min);
+                    context.lowest_left_in_place = Some(lowest);
                     break;
                 }
             }

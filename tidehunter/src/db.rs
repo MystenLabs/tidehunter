@@ -2731,6 +2731,18 @@ impl Db {
         receiver.recv().unwrap();
     }
 
+    /// Asks the relocation run under way, or the next one, to stop; the
+    /// returned receiver gets a message once it does.
+    #[cfg(test)]
+    pub(crate) fn cancel_relocation(&self) -> mpsc::Receiver<()> {
+        let (sender, receiver) = mpsc::channel();
+        self.relocator
+            .0
+            .send(RelocationCommand::Cancel(sender))
+            .unwrap();
+        receiver
+    }
+
     /// Wait for all background threads to finish by polling until no strong references remain.
     ///
     /// The caller is responsible to make sure there is no more alive Arc references to the Db held by the user.
