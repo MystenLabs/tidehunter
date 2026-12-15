@@ -20,10 +20,13 @@
 //! cost is bounded by the un-synced tail instead of the whole side WAL.
 //!
 //! Write ordering within a control-region store: capture frontier → fsync
-//! side WAL → save watermark → store control region. Saving before the CR
-//! store matters: a CR must never reference positions above the persisted
-//! watermark, or a torn frame between the stale watermark and those
-//! positions could still truncate them at reopen.
+//! side WAL → save watermark (file synced, renamed into place, directory
+//! synced) → store control region. Saving before the CR store matters: a CR
+//! must never reference positions above the persisted watermark, or a torn
+//! frame between the stale watermark and those positions could still
+//! truncate them at reopen. The directory sync makes the rename durable, and
+//! with it every side-WAL file created in the directory since the previous
+//! save, before the control region that points into them.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -55,6 +58,9 @@ pub(crate) fn read(gen_path: &Path) -> io::Result<u64> {
 /// Caller contract: `durable` is the side allocator's frontier captured
 /// after the flush snapshot was taken, and every side-WAL byte below the
 /// frames it covers has been fsynced.
+///
+/// Returns once the watermark and the directory entries of `gen_path` are
+/// on disk.
 pub(crate) fn save(gen_path: &Path, durable: u64) -> io::Result<()> {
     let target = gen_path.join(GEN_WATERMARK_FILE);
     let tmp = target.with_extension("tmp");
@@ -73,7 +79,7 @@ pub(crate) fn save(gen_path: &Path, durable: u64) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, &target)?;
-    Ok(())
+    File::open(gen_path)?.sync_all()
 }
 
 #[cfg(test)]
