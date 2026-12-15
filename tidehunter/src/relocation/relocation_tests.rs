@@ -2077,9 +2077,6 @@ fn index_based_relocation_with_key_indexing(indexing: KeyIndexing) {
         assert_eq!(filter_calls.load(Ordering::Relaxed), n);
         assert_eq!(filter_short_keys.load(Ordering::Relaxed), 0);
         check_all(&db, "after the relocation pass");
-        // The index-based pass stores no control region after its GC; store
-        // one so the reopen reads the relocated copies through their blobs.
-        db.rebuild_control_region().unwrap();
         db.wait_for_background_threads_to_finish();
     }
     let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
@@ -5470,4 +5467,99 @@ fn test_state_snapshot_refused_with_side_wal_records() {
         other => panic!("the state snapshot must be refused, got {other:?}"),
     }
     db.wait_for_background_threads_to_finish();
+}
+
+/// An index-based pass that copies a key's value within the main WAL and
+/// deletes the original keeps the copy readable after a reopen, and the
+/// value a WAL-based pass promoted for the key earlier stays hidden behind
+/// it: the pass stores a control region before its GC, and a value whose
+/// frame is gone turns into a tombstone rather than letting the promoted one
+/// show.
+#[test]
+fn test_index_based_pass_keeps_the_newer_value_over_a_promoted_one() {
+    for promote in [false, true] {
+        let dir = tempdir::TempDir::new("index_based_newer_over_promoted").unwrap();
+        let mut config = small_config();
+        config.wal_file_size = 2 * config.frag_size;
+        config.wal_generations = 2;
+        config.l0_max_entries = Some(1);
+        let config = force_unload_config(&config);
+        let mut ksb = KeyShapeBuilder::new();
+        ksb.add_key_space_config(
+            "k",
+            8,
+            1,
+            KeyType::uniform(1),
+            KeySpaceConfig::new().with_promote_during_relocation(promote),
+        );
+        ksb.add_key_space_config("o", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+        let key_shape = ksb.build();
+        let key = 100u64.to_be_bytes().to_vec();
+        let older = vec![1u8; 100 * 1000];
+        let newer = vec![3u8; 100 * 1000];
+        let mut next = 0u64;
+        {
+            let metrics = Metrics::new();
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                metrics.clone(),
+            )
+            .unwrap();
+            let k = db.ks("k");
+            db.insert(k, key.clone(), older.clone()).unwrap();
+            db.insert(k, 101u64.to_be_bytes().to_vec(), vec![2u8; 100 * 1000])
+                .unwrap();
+            fill_other_key_space(&db, &mut next, 30);
+            db.force_rebuild_control_region().unwrap();
+            relocate_past_checkpoint(&db, &mut next);
+            assert_eq!(db.ks_context(k).has_promoted(), promote);
+            let newer_at = db.wal_writer.position();
+            db.insert(k, key.clone(), newer.clone()).unwrap();
+            fill_other_key_space(&db, &mut next, 40);
+            db.force_rebuild_control_region().unwrap();
+            db.start_blocking_relocation_with_strategy(RelocationStrategy::IndexBased(None));
+            assert!(
+                db.wal.min_wal_position() > newer_at,
+                "the pass deletes the file of the newer value's original (promote = {promote})"
+            );
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after the pass (promote = {promote})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+        {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let k = db.ks("k");
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after a reopen (promote = {promote})"
+            );
+            db.insert(k, 200u64.to_be_bytes().to_vec(), vec![4u8; 100 * 1000])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after the next flush of the cell (promote = {promote})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+        assert_eq!(
+            db.get(db.ks("k"), &key).unwrap(),
+            Some(newer.into()),
+            "after a second reopen (promote = {promote})"
+        );
+    }
 }

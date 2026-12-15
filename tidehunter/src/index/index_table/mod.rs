@@ -1418,18 +1418,44 @@ impl IndexTable {
     /// durable outside the main WAL and no G0 cutoff can obsolete them —
     /// the comparison doubles as the generation check.
     ///
-    /// With `keep_tombstones`, a tombstone is kept whatever its offset. A
-    /// tombstone carries the G0 offset of its Remove frame, so the floor can
-    /// pass it while a flagged value it shadows, in this table or in a deeper
-    /// level, stays: dropping the tombstone alone would bring the value back.
-    /// A key space with promoted records needs that; elsewhere every value a
-    /// tombstone below the floor shadows is below the floor too.
-    pub fn retain_above_position(&mut self, last_processed: u64, keep_tombstones: bool) {
+    /// With `keep_tombstones`, nothing below the floor is dropped: a
+    /// tombstone is kept whatever its offset, and a value below the floor
+    /// turns into a tombstone at its offset. Either can shadow an older
+    /// flagged value of the same key, in this table or in a deeper level,
+    /// that the floor does not reach: a tombstone carries the G0 offset of
+    /// its Remove frame, and a value whose frame is gone must not let the
+    /// older one show. A key space with promoted records needs that;
+    /// elsewhere every value an entry below the floor shadows is below the
+    /// floor too.
+    ///
+    /// Returns whether any entry was dropped or turned into a tombstone.
+    pub fn retain_above_position(&mut self, last_processed: u64, keep_tombstones: bool) -> bool {
         let keep = |iwp: &IndexWalPosition| {
             iwp.offset >= last_processed || (keep_tombstones && iwp.is_removed())
         };
-        self.retain_flat(|_, iwp| keep(&iwp).then_some(iwp));
-        self.retain(|_, v| keep(v));
+        let mut changed = false;
+        self.retain_flat(|_, iwp| {
+            if keep(&iwp) {
+                return Some(iwp);
+            }
+            changed = true;
+            keep_tombstones.then(|| iwp.into_removed())
+        });
+        self.data.retain(|_, positions| {
+            let latest = *positions.last().expect("data positions are never empty");
+            if keep(&latest) {
+                return true;
+            }
+            changed = true;
+            if keep_tombstones {
+                *positions = smallvec![latest.into_removed()];
+            }
+            keep_tombstones
+        });
+        let (kb, dc) = self.recount_stats();
+        self.key_bytes = kb;
+        self.dirty_count = dc;
+        changed
     }
 
     /// Compact index by retaining keys identified by the compactor.
@@ -2146,6 +2172,14 @@ impl IndexWalPosition {
         self.kind == IndexEntryKind::Removed
     }
 
+    /// A tombstone at this entry's offset.
+    fn into_removed(self) -> Self {
+        Self {
+            kind: IndexEntryKind::Removed,
+            ..self
+        }
+    }
+
     pub fn is_clean(&self) -> bool {
         self.kind == IndexEntryKind::Clean
     }
@@ -2634,7 +2668,7 @@ mod tests {
 
         // Retain only entries with offset > 250
         let len_before = index.len();
-        index.retain_above_position(250, false);
+        assert!(index.retain_above_position(250, false));
         let len_after = index.len();
         assert_eq!(len_before - len_after, 2); // Removed 2 entries
 

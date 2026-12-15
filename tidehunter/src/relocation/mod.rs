@@ -278,10 +278,14 @@ impl RelocationDriver {
             return Ok(());
         }
 
-        let gc_watermark = std::cmp::min(
-            watermarks.gc_watermark(),
-            db.control_region_store.lock().last_position(),
-        );
+        // The pass re-pointed cells at copies through relocation flushes, so
+        // only their new blobs reach the copies: replay skips relocated
+        // frames. Store a control region listing those blobs before the
+        // originals go, as the WAL-based pass does after each stripe;
+        // otherwise a reopen from the previous control region reads the
+        // pre-pass blobs, which point into the deleted files.
+        let replay_from = db.rebuild_control_region()?;
+        let gc_watermark = std::cmp::min(watermarks.gc_watermark(), replay_from);
 
         db.wal_writer.gc(gc_watermark)?;
         Ok(())

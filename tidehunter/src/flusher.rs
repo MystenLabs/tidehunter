@@ -407,14 +407,15 @@ impl IndexFlusherThread {
         let keep_tombstones = ctx.has_promoted();
         match cutoff {
             Some(cutoff) => {
-                let length = merged_l0.len();
-                merged_l0.retain_above_position(cutoff, keep_tombstones);
-                if merged_l0.len() == length {
+                if !merged_l0.retain_above_position(cutoff, keep_tombstones) {
                     return None;
                 }
             }
             // TODO: Used only if relocation doesn't call sync flush. Remove if no such implementation is needed anymore
-            None => merged_l0.retain_above_position(loader.min_wal_position(), keep_tombstones),
+            None => {
+                let _: bool =
+                    merged_l0.retain_above_position(loader.min_wal_position(), keep_tombstones);
+            }
         }
 
         // Decide: write as a new L0 on top of the existing L1, or promote by
@@ -532,10 +533,11 @@ impl IndexFlusherThread {
     /// only sees the in-memory/L0 overlay, so without this the entries stay
     /// forever. Tombstones are stripped last because nothing below this level
     /// remains to be shadowed; in a key space with promoted records the floor
-    /// keeps them, so `clean_self` drops each together with the flat entry it
-    /// shadows (see `IndexTable::retain_above_position`).
+    /// keeps them and turns the values below it into tombstones, so
+    /// `clean_self` drops each together with the flat entry it shadows (see
+    /// `IndexTable::retain_above_position`).
     fn process_l1_blob<L: Loader>(loader: &L, ctx: &KsContext, table: &mut IndexTable) {
-        table.retain_above_position(loader.min_wal_position(), ctx.has_promoted());
+        let _: bool = table.retain_above_position(loader.min_wal_position(), ctx.has_promoted());
         Self::run_compactor(ctx, table);
         table.clean_self();
     }
