@@ -116,11 +116,24 @@ struct GenerationWals {
 /// flight, so the next store syncs the files from there on. 0 until the
 /// first store, which syncs every file: a frame written before the open
 /// may still be only in the page cache.
+///
+/// A WAL sync or watermark save that fails during a store sets `failed`,
+/// and every later store of this `Db` then fails before it syncs anything.
+/// After a failed fsync Linux may drop the dirty pages and report the next
+/// fsync of the same file as a success, so a retry could store a control
+/// region pointing at bytes that never reached the disk, and the relocation
+/// GC and side-WAL reclamation that follow a store would delete the only
+/// durable copies. Reopening the `Db` replays from the last stored control
+/// region instead.
 struct StoreSync {
     main_from: u64,
     index_from: u64,
     side_from: Vec<u64>,
     saved_watermarks: Vec<u64>,
+    failed: bool,
+    /// Makes the next WAL sync of a store fail, for tests.
+    #[cfg(test)]
+    fail_next_sync: bool,
 }
 
 /// The files of one side WAL that reclamation has emptied: every record
@@ -291,6 +304,9 @@ impl Db {
                 index_from: 0,
                 side_from: vec![0; generation_watermarks.len()],
                 saved_watermarks: generation_watermarks,
+                failed: false,
+                #[cfg(test)]
+                fail_next_sync: false,
             }),
             config,
             metrics: metrics.clone(),
@@ -2285,36 +2301,15 @@ impl Db {
         // or a promotion burst spans several files, and their background
         // msyncs carry no completion guarantee.
         let mut sync = self.store_sync.lock();
-        let index_from = self.index_writer.unlatched_last_processed().as_u64();
-        self.sync_wal_for_store(&self.indexes, sync.index_from)?;
-        let main_from = self.wal_writer.unlatched_last_processed().as_u64();
-        self.sync_wal_for_store(&self.wal, sync.main_from)?;
-        // After each side-WAL sync, persist the generation's durable
-        // watermark — the side allocator's frontier, above every position
-        // this control region can reference. The next open resumes the tail
-        // scan from it, so a torn in-flight frame left below referenced
-        // frames by a crash can never truncate them (see
-        // `crate::gen_watermark`). Saved before `crs.store` so no control
-        // region ever references positions above the persisted watermark,
-        // and skipped when the saved one is current.
-        let mut watermarks = Vec::with_capacity(self.generation_wals.len());
-        for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
-            let writer = &self.generation_writers[idx];
-            let side_from = writer.unlatched_last_processed().as_u64();
-            // Not above the start of a file the mapper has not created yet:
-            // nothing the snapshot points at is in it, and a reopen then
-            // finds every file holding an offset below the watermark.
-            let durable = gen_wal.within_created_files(writer.position());
-            self.sync_wal_for_store(gen_wal, sync.side_from[idx])?;
-            if durable != sync.saved_watermarks[idx] {
-                gen_watermark::save(&self.generation_paths[idx], durable)?;
-                sync.saved_watermarks[idx] = durable;
-            }
-            sync.side_from[idx] = side_from;
-            watermarks.push(durable);
+        if sync.failed {
+            return Err(DbError::Io(io::Error::other(
+                "a WAL sync or side-WAL watermark save failed during an earlier \
+                 control-region store; reopen the database",
+            )));
         }
-        sync.index_from = index_from;
-        sync.main_from = main_from;
+        let synced = self.sync_for_store(&mut sync);
+        sync.failed = synced.is_err();
+        let watermarks = synced?;
         drop(sync);
         // Read after the snapshot, like the watermarks: a key space is
         // marked before its first copy is written, and the snapshot took
@@ -2392,6 +2387,47 @@ impl Db {
 
     /// Syncs every file of `wal` holding an offset at or above `from`, for a
     /// control-region store (see `StoreSync`).
+    /// The WAL syncs and side-WAL watermark saves of a control-region store
+    /// (see `rebuild_control_region_from`). Returns the durable watermark of
+    /// each side WAL.
+    fn sync_for_store(&self, sync: &mut StoreSync) -> DbResult<Vec<u64>> {
+        #[cfg(test)]
+        if std::mem::take(&mut sync.fail_next_sync) {
+            return Err(DbError::Io(io::Error::other("injected WAL sync failure")));
+        }
+        let index_from = self.index_writer.unlatched_last_processed().as_u64();
+        self.sync_wal_for_store(&self.indexes, sync.index_from)?;
+        let main_from = self.wal_writer.unlatched_last_processed().as_u64();
+        self.sync_wal_for_store(&self.wal, sync.main_from)?;
+        // After each side-WAL sync, persist the generation's durable
+        // watermark — the side allocator's frontier, above every position
+        // this control region can reference. The next open resumes the tail
+        // scan from it, so a torn in-flight frame left below referenced
+        // frames by a crash can never truncate them (see
+        // `crate::gen_watermark`). Saved before `crs.store` so no control
+        // region ever references positions above the persisted watermark,
+        // and skipped when the saved one is current.
+        let mut watermarks = Vec::with_capacity(self.generation_wals.len());
+        for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
+            let writer = &self.generation_writers[idx];
+            let side_from = writer.unlatched_last_processed().as_u64();
+            // Not above the start of a file the mapper has not created yet:
+            // nothing the snapshot points at is in it, and a reopen then
+            // finds every file holding an offset below the watermark.
+            let durable = gen_wal.within_created_files(writer.position());
+            self.sync_wal_for_store(gen_wal, sync.side_from[idx])?;
+            if durable != sync.saved_watermarks[idx] {
+                gen_watermark::save(&self.generation_paths[idx], durable)?;
+                sync.saved_watermarks[idx] = durable;
+            }
+            sync.side_from[idx] = side_from;
+            watermarks.push(durable);
+        }
+        sync.index_from = index_from;
+        sync.main_from = main_from;
+        Ok(watermarks)
+    }
+
     fn sync_wal_for_store(&self, wal: &Wal, from: u64) -> DbResult<()> {
         let synced = wal.fsync_from(from)?;
         self.metrics
@@ -3102,6 +3138,54 @@ mod generation_wal_tests {
     use super::*;
     use crate::key_shape::{KeyShapeBuilder, KeyType};
     use tempdir::TempDir;
+
+    /// After a WAL sync fails during a control-region store, every later
+    /// store of the `Db` fails too and stores nothing, and a reopen replays
+    /// from the last control region stored before the failure.
+    #[test]
+    fn test_store_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_store_after_failed_sync").unwrap();
+        let mut config = Config::small();
+        config.wal_generations = 2;
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(config);
+        {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            let stored = db.control_region_store.lock().last_position();
+            db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2u8; 100])
+                .unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            for attempt in 0..3 {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "store attempt {attempt} after the failed sync"
+                );
+                assert_eq!(db.control_region_store.lock().last_position(), stored);
+            }
+            db.wait_for_background_threads_to_finish();
+        }
+        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+        let ks = db.ks("test");
+        for key in [1u64, 2] {
+            assert!(
+                db.get(ks, &key.to_be_bytes()).unwrap().is_some(),
+                "key {key} after the reopen"
+            );
+        }
+        db.force_rebuild_control_region().unwrap();
+    }
 
     #[test]
     fn test_write_read_and_restart_generation_wal() {
