@@ -2773,6 +2773,192 @@ fn test_state_snapshot_restore_refused_without_first_wal_file() {
     );
 }
 
+// A pointer at the end of the first main-WAL file is not within it: the
+// writer resumes in the second file, which the restore deletes. Such a
+// restore is refused, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_at_the_end_of_the_first_wal_file() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-end-of-first-file-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-end-of-first-file").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.single_ks(), vec![1, 2, 3, 4], vec![5])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+    }
+    std::fs::write(
+        snapshot_path.path().join("ptr"),
+        bincode::serialize(&config.wal_file_size).unwrap(),
+    )
+    .unwrap();
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    assert_eq!(
+        db.get(db.single_ks(), &[1, 2, 3, 4]).unwrap(),
+        Some(vec![5].into())
+    );
+}
+
+// Every control-region store deletes the index files no index blob it
+// references is in, so index files the snapshot's control region points at
+// can be gone while the main WAL is still within its first file. The restore
+// is refused, leaving the database as it was.
+#[test]
+fn test_state_snapshot_restore_refused_without_index_files() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-no-index-files-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-no-index-files").unwrap();
+    let mut config = Config::small();
+    config.snapshot_unload_threshold = 0;
+    let config = Arc::new(config);
+    let key_shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
+    let keys = 20_000u64;
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        for key in 0..keys {
+            db.insert(ks, key.to_be_bytes().to_vec(), vec![1]).unwrap();
+        }
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        for round in 0..30u64 {
+            for i in 0..1000u64 {
+                let key = (round * 1000 + i) % keys;
+                db.insert(ks, key.to_be_bytes().to_vec(), vec![2]).unwrap();
+            }
+            db.rebuild_control_region().unwrap();
+        }
+        assert!(
+            db.wal_writer.position() < db.wal.wal_file_size(),
+            "the main WAL must stay within its first file"
+        );
+        assert!(
+            !db.indexes
+                .file_ids()
+                .contains(&crate::wal::position::WalFileId::new_for_test(0)),
+            "the scenario needs the first index file deleted"
+        );
+        db.wait_for_background_threads_to_finish();
+    }
+    let control_region = std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap();
+    assert_state_snapshot_unsupported(Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ));
+    assert_eq!(
+        std::fs::read(db_path.path().join(CONTROL_REGION_FILE)).unwrap(),
+        control_region,
+        "the control region must be left as it was"
+    );
+    let db = Db::open(db_path.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.single_ks();
+    for key in 0..keys {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(vec![2].into()),
+            "key {key}"
+        );
+    }
+}
+
+// A crash during a restore can leave the saved control region next to the WAL
+// written since. The restore's marker keeps such a database from opening
+// until the restore is run again, which completes it.
+#[test]
+fn test_interrupted_state_snapshot_restore_blocks_open() {
+    let db_path = tempdir::TempDir::new("test-state-snapshot-interrupted-db").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test-state-snapshot-interrupted").unwrap();
+    let config = Arc::new(Config::small());
+    let key_shape = KeyShape::new_single(4, 16, KeyType::uniform(16));
+    {
+        let db = Db::open(
+            db_path.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.single_ks();
+        db.insert(ks, vec![1, 2, 3, 4], vec![5]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(PathBuf::from(snapshot_path.path()))
+            .unwrap();
+        db.insert(ks, vec![6, 7, 8, 9], vec![10]).unwrap();
+        db.rebuild_control_region().unwrap();
+    }
+    // The state a crash right after the restore replaced the control region
+    // leaves.
+    std::fs::File::create(
+        db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE),
+    )
+    .unwrap();
+    std::fs::copy(
+        snapshot_path.path().join(CONTROL_REGION_FILE),
+        db_path.path().join(CONTROL_REGION_FILE),
+    )
+    .unwrap();
+    match Db::open(
+        db_path.path(),
+        key_shape.clone(),
+        config.clone(),
+        Metrics::new(),
+    ) {
+        Err(DbError::Io(err)) => assert!(err.to_string().contains("interrupted"), "{err}"),
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("a database with an interrupted restore must not open"),
+    }
+    let db = Db::restore_state_snapshot(
+        PathBuf::from(snapshot_path.path()),
+        PathBuf::from(db_path.path()),
+        key_shape,
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    assert_eq!(db.get(ks, &[1, 2, 3, 4]).unwrap(), Some(vec![5].into()));
+    assert_eq!(db.get(ks, &[6, 7, 8, 9]).unwrap(), None);
+    assert!(
+        !db_path
+            .path()
+            .join(crate::state_snapshot::RESTORE_IN_PROGRESS_FILE)
+            .exists()
+    );
+}
+
 #[test]
 fn test_state_snapshot_empty() {
     let db_path = tempdir::TempDir::new("test-state-snapshot-empty-db").unwrap();

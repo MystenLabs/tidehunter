@@ -310,6 +310,15 @@ impl ControlRegion {
         Ok(control_region)
     }
 
+    /// Every on-disk index-blob position the control region file at `path`
+    /// references, read without checking the file against a key shape.
+    pub(crate) fn read_index_positions(path: &Path) -> io::Result<Vec<WalPosition>> {
+        let bytes = fs::read(path)?;
+        let control_region = Self::deserialize_any_version(&bytes)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        Ok(control_region.snapshot.iter_valid_val_positions().collect())
+    }
+
     /// `Config::wal_generations` recorded in the control region file at
     /// `path`: `Some` when the file carries side-WAL state, `None` when it
     /// does not or does not exist. Reads only the head of the file.

@@ -5255,6 +5255,101 @@ fn test_read_racing_relocation_gc_above_a_kept_file_finds_the_copy() {
     db.wait_for_background_threads_to_finish();
 }
 
+// The side WALs are empty when a state snapshot is taken, so a restore
+// removes what they hold since: files, the holes reclamation left and the
+// durable watermark, none of which the saved control region knows about.
+#[test]
+fn test_state_snapshot_restore_clears_side_wals() {
+    let dir = tempdir::TempDir::new("test_state_snapshot_restore_side_wals").unwrap();
+    let snapshot = tempdir::TempDir::new("test_state_snapshot_restore_side_wals_saved").unwrap();
+    let config = two_generation_config();
+    let frag = config.frag_size;
+    let main_file0 = dir.path().join("wal_0000000000000000");
+    let mut next = PROMOTED_KEYS.start;
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(snapshot.path().to_path_buf())
+            .unwrap();
+        while db.wal_writer.position() < frag + frag / 2 {
+            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+            next += 1;
+        }
+        db.wait_for_background_threads_to_finish();
+    }
+    {
+        // After the reopen, garbage collection keeps main-WAL file 0, so the
+        // restore is not refused for its absence.
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        while db.wal_writer.position() < config.wal_file_size + frag / 4 {
+            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+            next += 1;
+        }
+        relocate_written_so_far(&db, 0);
+        rewrite_most_promoted_keys(&db);
+        relocate_written_so_far(&db, 1);
+        let reclaimed = reclaimed_g1_files(dir.path(), &config);
+        assert!(!reclaimed.is_empty(), "the second pass must reclaim");
+        wait_until_unlinked(&reclaimed);
+        db.wait_for_background_threads_to_finish();
+    }
+    assert!(
+        main_file0.exists(),
+        "main-WAL file 0 must survive the passes"
+    );
+    let db = Db::restore_state_snapshot(
+        snapshot.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &1u64.to_be_bytes()).unwrap(),
+        Some(vec![1].into())
+    );
+    assert_eq!(
+        db.get(ks, &PROMOTED_KEYS.start.to_be_bytes()).unwrap(),
+        None
+    );
+    assert_eq!(db.generation_writers[0].position(), 0);
+    db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2]).unwrap();
+    db.rebuild_control_region().unwrap();
+    db.wait_for_background_threads_to_finish();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &2u64.to_be_bytes()).unwrap(),
+        Some(vec![2].into())
+    );
+    db.wait_for_background_threads_to_finish();
+}
+
 // A state snapshot saves the control region but not the side WALs it points
 // into, so it is refused while a side WAL holds records.
 #[test]

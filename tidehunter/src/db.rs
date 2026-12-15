@@ -150,6 +150,7 @@ impl Db {
         config.validate();
         let path = path.canonicalize()?;
         let lock = DbLock::acquire(&path, config.open_lock_retry_timeout)?;
+        state_snapshot::check_no_interrupted_restore(&path)?;
         let (key_shape, keyspaces, registry_dirty) = Self::reconcile_key_shape(&path, key_shape)?;
         // Validate the *reconciled* shape: a keyspace retained from the
         // persisted registry (dropped from the declared shape) carries its
@@ -2549,17 +2550,16 @@ impl Db {
             .unwrap()
     }
 
-    /// Create a snapshot of the current db state
     /// Saves a state snapshot to `snapshot_path`: the control region and the
     /// main WAL's write position. [`Self::restore_state_snapshot`] rewinds the
     /// main WAL to that position within its first file, so the snapshot is
-    /// refused (`ErrorKind::Unsupported`) once the main WAL has grown past
-    /// its first file or relocation reclaimed that file, and while a side WAL
-    /// holds records, whose files the snapshot does not save.
+    /// refused (`ErrorKind::Unsupported`) once the main WAL has reached the
+    /// end of its first file or relocation reclaimed that file, and while a
+    /// side WAL holds records, whose files the snapshot does not save. No
+    /// control region is stored while the snapshot is taken, so the saved
+    /// one references no position at or above the saved one.
     pub fn create_state_snapshot(&self, snapshot_path: PathBuf) -> DbResult<()> {
         let guard = self.control_region_store.lock();
-        let control_region_path = guard.path().clone();
-        drop(guard);
         let wal_position = self.wal_writer.position();
         if self.wal.min_wal_position() > 0 {
             return Err(state_snapshot::unsupported(
@@ -2567,10 +2567,11 @@ impl Db {
             )
             .into());
         }
-        if wal_position > self.wal.wal_file_size() {
-            return Err(
-                state_snapshot::unsupported("the main WAL has grown past its first file").into(),
-            );
+        if wal_position >= self.wal.wal_file_size() {
+            return Err(state_snapshot::unsupported(
+                "the main WAL has reached the end of its first file",
+            )
+            .into());
         }
         if self
             .generation_writers
@@ -2579,7 +2580,7 @@ impl Db {
         {
             return Err(state_snapshot::unsupported("a side WAL holds records").into());
         }
-        state_snapshot::create(&wal_position, &control_region_path, snapshot_path)
+        state_snapshot::create(&wal_position, guard.path(), snapshot_path)
     }
 
     /// Restore the database from a snapshot
