@@ -3524,7 +3524,7 @@ fn test_promote_during_relocation_without_multi_gen_rejected() {
     );
     let key_shape = ksb.build();
 
-    let _ = Db::open(dir.path(), key_shape, config, Metrics::new());
+    let _: DbResult<Arc<Db>> = Db::open(dir.path(), key_shape, config, Metrics::new());
 }
 
 // The WAL-based relocation pass routes filtered keyspaces to the

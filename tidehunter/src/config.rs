@@ -575,6 +575,6 @@ mod tests {
     fn test_generation_bits_zero_panics() {
         let mut c = Config::small();
         c.wal_generations = 0;
-        let _ = c.generation_bits();
+        let _: u8 = c.generation_bits();
     }
 }

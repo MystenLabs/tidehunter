@@ -25,7 +25,7 @@
 //! watermark, or a torn frame between the stale watermark and those
 //! positions could still truncate them at reopen.
 
-use std::fs::{File, OpenOptions, rename};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -72,7 +72,7 @@ pub(crate) fn save(gen_path: &Path, durable: u64) -> io::Result<()> {
     file.write_all(&serialized)?;
     file.sync_all()?;
     drop(file);
-    rename(&tmp, &target)?;
+    fs::rename(&tmp, &target)?;
     Ok(())
 }
 
