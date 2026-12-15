@@ -1417,9 +1417,19 @@ impl IndexTable {
     /// construction. That is the intended semantics: flagged entries are
     /// durable outside the main WAL and no G0 cutoff can obsolete them —
     /// the comparison doubles as the generation check.
-    pub fn retain_above_position(&mut self, last_processed: u64) {
-        self.retain_flat(|_, iwp| (iwp.offset >= last_processed).then_some(iwp));
-        self.retain(|_, v| v.offset >= last_processed);
+    ///
+    /// With `keep_tombstones`, a tombstone is kept whatever its offset. A
+    /// tombstone carries the G0 offset of its Remove frame, so the floor can
+    /// pass it while a flagged value it shadows, in this table or in a deeper
+    /// level, stays: dropping the tombstone alone would bring the value back.
+    /// A key space with promoted records needs that; elsewhere every value a
+    /// tombstone below the floor shadows is below the floor too.
+    pub fn retain_above_position(&mut self, last_processed: u64, keep_tombstones: bool) {
+        let keep = |iwp: &IndexWalPosition| {
+            iwp.offset >= last_processed || (keep_tombstones && iwp.is_removed())
+        };
+        self.retain_flat(|_, iwp| keep(&iwp).then_some(iwp));
+        self.retain(|_, v| keep(v));
     }
 
     /// Compact index by retaining keys identified by the compactor.
@@ -2621,7 +2631,7 @@ mod tests {
 
         // Retain only entries with offset > 250
         let len_before = index.len();
-        index.retain_above_position(250);
+        index.retain_above_position(250, false);
         let len_after = index.len();
         assert_eq!(len_before - len_after, 2); // Removed 2 entries
 

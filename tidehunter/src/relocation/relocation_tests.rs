@@ -4782,3 +4782,126 @@ fn test_side_wal_reclamation_crash_before_control_region_store() {
     wait_until_unlinked(&reclaimed);
     assert_keys_after_rewrite(&db);
 }
+
+/// Writes `n` records of 100 KB to `o`, from key `*next` on.
+fn fill_other_key_space(db: &Db, next: &mut u64, n: u64) {
+    let o = db.ks("o");
+    for _ in 0..n {
+        db.insert(o, next.to_be_bytes().to_vec(), vec![50u8; 100 * 1000])
+            .unwrap();
+        *next += 1;
+    }
+}
+
+/// Runs a relocation pass. A run relocates only below its frontier, so a
+/// checkpoint holds the frontier while a few records are written past it.
+fn relocate_past_checkpoint(db: &Arc<Db>, next: &mut u64) {
+    let checkpoint = db.checkpoint();
+    fill_other_key_space(db, next, 3);
+    db.start_blocking_relocation();
+    drop(checkpoint);
+}
+
+/// A key removed after relocation promoted its record stays removed once the
+/// WAL floor passes its tombstone. `k` never unloads its cell, so the cell
+/// keeps the tombstone in memory at the G0 offset of its Remove frame; the
+/// run that moves the floor past it has nothing to copy in the cell. The
+/// next flush of the cell (a relocation flush with `relocation_flush`, a
+/// control-region rebuild otherwise) must not drop the tombstone and leave
+/// the promoted value it shadows. Checked in memory and after a reopen.
+fn removed_key_stays_removed_after_floor_passes_tombstone(relocation_flush: bool) {
+    let dir = tempdir::TempDir::new("test_removed_key_floor").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    config.l0_max_entries = Some(4);
+    let config = force_unload_config(&config);
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .disable_unload()
+            .with_promote_during_relocation(true),
+    );
+    ksb.add_key_space_config("o", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    let key_shape = ksb.build();
+    let metrics = Metrics::new();
+    let value = |b: u8| vec![b; 100 * 1000];
+    let key = 100u64.to_be_bytes().to_vec();
+    let mut next = 0u64;
+    let verify = |db: &Arc<Db>, label: &str| {
+        let k = db.ks("k");
+        assert_eq!(db.get(k, &key).unwrap(), None, "{label}: get");
+        assert!(!db.exists(k, &key).unwrap(), "{label}: exists");
+        assert!(
+            !db.iterator(k)
+                .any(|entry| entry.unwrap().0.as_ref() == key.as_slice()),
+            "{label}: iterator"
+        );
+        assert_eq!(
+            db.get(k, &101u64.to_be_bytes()).unwrap(),
+            Some(value(2).into()),
+            "{label}: a promoted key next to it"
+        );
+    };
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let k = db.ks("k");
+        for i in 0..10u64 {
+            db.insert(k, (100 + i).to_be_bytes().to_vec(), value(i as u8 + 1))
+                .unwrap();
+        }
+        fill_other_key_space(&db, &mut next, 30);
+        db.force_rebuild_control_region().unwrap();
+        relocate_past_checkpoint(&db, &mut next);
+        assert!(
+            metrics.relocation_promoted.with_label_values(&["k"]).get() > 0,
+            "the first run must promote `k`"
+        );
+        assert_eq!(db.get(k, &key).unwrap(), Some(value(1).into()));
+
+        let removed_at = db.wal_writer.position();
+        db.remove(k, key.clone()).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        verify(&db, "after the removal");
+        fill_other_key_space(&db, &mut next, 40);
+        relocate_past_checkpoint(&db, &mut next);
+        assert!(
+            db.wal.min_wal_position() > removed_at,
+            "the WAL floor must have passed the tombstone"
+        );
+        verify(&db, "after the run that passed the tombstone");
+
+        db.insert(k, 200u64.to_be_bytes().to_vec(), value(9))
+            .unwrap();
+        if relocation_flush {
+            fill_other_key_space(&db, &mut next, 40);
+            relocate_past_checkpoint(&db, &mut next);
+        } else {
+            db.force_rebuild_control_region().unwrap();
+        }
+        verify(&db, "after the next flush of the cell");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    verify(&db, "after reopen");
+}
+
+#[test]
+fn test_removed_key_stays_removed_after_floor_passes_tombstone() {
+    removed_key_stays_removed_after_floor_passes_tombstone(false);
+}
+
+#[test]
+fn test_removed_key_stays_removed_after_floor_passes_tombstone_relocation_flush() {
+    removed_key_stays_removed_after_floor_passes_tombstone(true);
+}

@@ -780,6 +780,39 @@ mod tests {
     /// — not equal to `WalPosition::INVALID`'s `{u64::MAX, u32::MAX}`
     /// sentinel — and `from_disk` then re-encoded them as Clean entries
     /// pointing at offset `u64::MAX`, silently losing the tombstone.
+    /// With `keep_tombstones`, a tombstone below the floor stays and keeps
+    /// shadowing the promoted (flagged) value it hides in flat; without it,
+    /// it goes like any entry below the floor and the value shows again.
+    #[test]
+    fn test_retain_above_position_keeps_tombstones() {
+        let shape = KeyShape::new_single_config_indexing(
+            KeyIndexing::variable_length(),
+            1,
+            KeyType::uniform(1),
+            Default::default(),
+        );
+        let ks = shape.ks(KeySpace::first());
+        let promoted = WalPosition::new(WalPosition::encode_offset(1, 100, 1), 10);
+        for keep_tombstones in [false, true] {
+            // Blobs deserialize flat-only: the promoted value sits in flat,
+            // as it does in a cell loaded from its levels.
+            let mut on_disk = IndexTable::default();
+            on_disk.insert(Bytes::from(vec![1u8]), promoted);
+            let mut index = LookupHeaderIndex
+                .deserialize_index(ks, LookupHeaderIndex.serialize_index(&on_disk, ks));
+            index.remove(Bytes::from(vec![1u8]), WalPosition::test_value(200));
+            index.insert(Bytes::from(vec![2u8]), WalPosition::test_value(150));
+            index.retain_above_position(250, keep_tombstones);
+            let expected = if keep_tombstones {
+                WalPosition::INVALID
+            } else {
+                promoted
+            };
+            assert_eq!(index.get(&[1]), Some(expected), "{keep_tombstones}");
+            assert!(index.get(&[2]).is_none(), "{keep_tombstones}");
+        }
+    }
+
     /// An entry at the tombstone sentinel offset (how blobs written by some
     /// earlier builds store tombstones) is written back as a tombstone, and
     /// shadows the key after a round-trip.
