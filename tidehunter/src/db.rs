@@ -1672,7 +1672,8 @@ impl Db {
     ///
     /// Panics on the tombstone sentinel offset, whatever length it is paired
     /// with: no record lives there, and with its flag bit set it would decode
-    /// as a side-WAL position.
+    /// as a side-WAL position. `read_value_entry` answers such a position
+    /// itself.
     fn value_wal_for(&self, position: WalPosition) -> (&Wal, WalPosition) {
         assert_ne!(
             position.offset(),
@@ -1707,8 +1708,13 @@ impl Db {
     /// file by garbage collection, a side-WAL file once reclamation had
     /// copied its live records elsewhere. A position in a side-WAL file that
     /// is missing without having been reclaimed is an error: the record must
-    /// not read as deleted.
+    /// not read as deleted. A position at the tombstone sentinel offset holds
+    /// no record (see `IndexWalPosition::into_wal_position`) and is `None`
+    /// too.
     fn read_value_entry(&self, position: WalPosition) -> DbResult<Option<WalEntry>> {
+        if position.offset() == WalPosition::INVALID.offset() {
+            return Ok(None);
+        }
         let (wal, target_position) = self.value_wal_for(position);
         let entry = self.read_report_entry(wal, target_position)?;
         if entry.is_none()
@@ -2913,6 +2919,34 @@ mod generation_wal_tests {
             "not equal to INVALID as a whole"
         );
         let _: (&Wal, WalPosition) = db.value_wal_for(sentinel_offset);
+    }
+
+    /// A position at the tombstone sentinel offset, with a length other than
+    /// `INVALID`'s, reads as gone, with and without a side WAL: index blobs
+    /// written by some earlier builds store tombstones that way.
+    #[test]
+    fn test_read_of_sentinel_offset_is_none() {
+        for wal_generations in [1, 2] {
+            let dir = TempDir::new("test_read_of_sentinel_offset").unwrap();
+            let mut config = Config::small();
+            config.wal_generations = wal_generations;
+            let mut builder = KeyShapeBuilder::new();
+            builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+            let db = Db::open(
+                dir.path(),
+                builder.build(),
+                Arc::new(config),
+                Metrics::new(),
+            )
+            .unwrap();
+            for len in [0, 0x3FFF_FFFF] {
+                let position = WalPosition::new(WalPosition::INVALID.offset(), len);
+                assert!(
+                    db.read_value_entry(position).unwrap().is_none(),
+                    "{position:?} with wal_generations = {wal_generations}"
+                );
+            }
+        }
     }
 }
 

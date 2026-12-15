@@ -780,6 +780,33 @@ mod tests {
     /// — not equal to `WalPosition::INVALID`'s `{u64::MAX, u32::MAX}`
     /// sentinel — and `from_disk` then re-encoded them as Clean entries
     /// pointing at offset `u64::MAX`, silently losing the tombstone.
+    /// An entry at the tombstone sentinel offset (how blobs written by some
+    /// earlier builds store tombstones) is written back as a tombstone, and
+    /// shadows the key after a round-trip.
+    #[test]
+    fn test_varlen_sentinel_offset_entry_written_as_tombstone() {
+        let shape = KeyShape::new_single_config_indexing(
+            KeyIndexing::variable_length(),
+            1,
+            KeyType::uniform(1),
+            Default::default(),
+        );
+        let ks = shape.ks(KeySpace::first());
+        for len in [0, 0x3FFF_FFFF] {
+            let mut table = IndexTable::default();
+            table.insert(
+                Bytes::from(vec![1u8]),
+                WalPosition::new(WalPosition::INVALID.offset(), len),
+            );
+            table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
+            table.clean_self();
+            let deserialized = LookupHeaderIndex
+                .deserialize_index(ks, LookupHeaderIndex.serialize_index(&table, ks));
+            assert_eq!(deserialized.get(&[1]), Some(WalPosition::INVALID));
+            assert_eq!(deserialized.get(&[2]), Some(WalPosition::test_value(100)));
+        }
+    }
+
     #[test]
     fn test_varlen_tombstone_roundtrip() {
         let shape = KeyShape::new_single_config_indexing(

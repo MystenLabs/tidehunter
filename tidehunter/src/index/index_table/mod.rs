@@ -997,11 +997,9 @@ impl IndexTable {
         if self.flat.is_empty() {
             // Fast path: only data entries (one per unique key, latest position).
             for (key, value) in self.data_iter_latest() {
-                let pos = if value.is_removed() {
-                    WalPosition::INVALID
-                } else {
-                    value.into_update_position()
-                };
+                // A tombstone, also one stored at the sentinel offset, is
+                // written as `INVALID`.
+                let pos = value.into_wal_position();
                 self.write_key_val(ks, out, visitor, key, pos);
             }
             return;
@@ -1042,11 +1040,7 @@ impl IndexTable {
                 }
             };
 
-            let pos = if iwp.is_removed() {
-                WalPosition::INVALID
-            } else {
-                iwp.into_update_position()
-            };
+            let pos = iwp.into_wal_position();
             self.write_key_val(ks, out, visitor, &key, pos);
 
             if advance_flat {
@@ -2110,12 +2104,19 @@ impl IndexWalPosition {
 
     /// If the index position is clean or modified, return the corresponding wal position.
     /// If the index wal position is removed, returns WalPosition::INVALID.
+    ///
+    /// No record lives at the tombstone sentinel offset (`u64::MAX`), so an
+    /// entry there of any kind or length is a tombstone too and also returns
+    /// `INVALID`. Variable-length blobs written by builds between `de06024`
+    /// and `1866101` hold tombstones that way, as Clean entries of length 0 or
+    /// `0x3FFF_FFFF`, and rewrites carry such entries over.
     fn into_wal_position(self) -> WalPosition {
         match self.kind {
+            IndexEntryKind::Removed => WalPosition::INVALID,
+            _ if self.offset == WalPosition::INVALID.offset() => WalPosition::INVALID,
             IndexEntryKind::Clean | IndexEntryKind::Modified => {
                 WalPosition::new(self.offset, self.len)
             }
-            IndexEntryKind::Removed => WalPosition::INVALID,
         }
     }
 
@@ -2204,6 +2205,22 @@ mod tests {
     use super::flat::{decode_kind_from_len, encode_kind_in_len};
     use super::*;
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
+
+    /// An entry at the tombstone sentinel offset is a tombstone whatever its
+    /// kind and length, in the overlay and once cleaned.
+    #[test]
+    fn test_sentinel_offset_entry_reads_as_tombstone() {
+        for len in [0, 0x3FFF_FFFF] {
+            let legacy = WalPosition::new(WalPosition::INVALID.offset(), len);
+            let mut table = IndexTable::default();
+            table.insert(Bytes::from(vec![1u8]), legacy);
+            table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "overlay");
+            table.clean_self();
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "cleaned");
+            assert_eq!(table.get(&[2]), Some(WalPosition::test_value(100)));
+        }
+    }
 
     #[test]
     fn test_encode_decode_kind_in_len() {
