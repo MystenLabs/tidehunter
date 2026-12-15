@@ -2108,10 +2108,11 @@ impl Db {
     /// generation-encoded `WalPosition`. Generation 0 maps to the main
     /// replay WAL; generations 1.. write to per-generation side WALs.
     ///
-    /// This does **not** update any index — it only appends a frame so the
-    /// caller can later read the bytes back via [`Db::read_record`].
-    /// Intended for the relocation promotion path.
-    pub fn write_to_generation(
+    /// This does **not** update any index or mark the key space promoted —
+    /// it only appends a frame, flagged as relocated, so a test can read the
+    /// bytes back via [`Db::read_record`].
+    #[cfg(test)]
+    pub(crate) fn write_to_generation(
         &self,
         generation: u8,
         ks: KeySpace,

@@ -348,6 +348,11 @@ impl Config {
     /// `Db::open` (catches struct-literal / deserialize bypasses).
     pub(crate) fn validate(&self) {
         assert!(
+            self.wal_generations >= 1,
+            "wal_generations must be at least 1 (the main WAL), given {}",
+            self.wal_generations
+        );
+        assert!(
             self.side_wal_min_occupancy_pct <= MAX_SIDE_WAL_MIN_OCCUPANCY_PCT,
             "side_wal_min_occupancy_pct must be at most {MAX_SIDE_WAL_MIN_OCCUPANCY_PCT}, given {}",
             self.side_wal_min_occupancy_pct
@@ -454,6 +459,14 @@ mod tests {
         let mut config = Config::small();
         config.batch_codec = Some(BatchCodec::Lz4);
         config.compressed_batch_cache_bytes = Some(0);
+        config.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "wal_generations must be at least 1")]
+    fn validate_rejects_zero_wal_generations() {
+        let mut config = Config::small();
+        config.wal_generations = 0;
         config.validate();
     }
 
