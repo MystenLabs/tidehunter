@@ -1033,7 +1033,9 @@ impl Db {
                         })?
                         .is_some())
                 } else {
-                    Ok(true)
+                    self.looked_up_position_reachable(deletions, w, || {
+                        self.large_table.get(context, reduced_key.as_ref(), self)
+                    })
                 }
             }
             GetResult::NotFound => Ok(false),
@@ -1823,6 +1825,34 @@ impl Db {
         }
         *deletions_before = deletions;
         true
+    }
+
+    /// Whether the record at `position`, which `lookup`, an index lookup,
+    /// returned, can still be read, without reading it: [`Self::exists`]
+    /// for a key space whose index holds full keys. A position in a deleted
+    /// WAL file is a stale entry, which `get` reads as a missing key, unless
+    /// the file was deleted after `deletions_before` was loaded: the key may
+    /// then have been copied and re-pointed, so `lookup` runs again, as in
+    /// [`Self::read_looked_up_value`].
+    fn looked_up_position_reachable(
+        &self,
+        mut deletions_before: u64,
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<bool> {
+        loop {
+            if !self.position_unreachable(position) {
+                return Ok(true);
+            }
+            if !self.should_look_up_again(&mut deletions_before, position) {
+                return Ok(false);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(..) => return Ok(true),
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(false),
+            }
+        }
     }
 
     /// Reads the value of `k` at `position`, which `lookup`, an index lookup

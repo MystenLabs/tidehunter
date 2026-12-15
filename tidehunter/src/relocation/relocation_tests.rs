@@ -528,6 +528,11 @@ fn test_wal_relocation_basic_flow() {
         db.get(ks, 1500_u32.to_be_bytes().as_ref()).unwrap(),
         Some(value.clone().into())
     );
+    // The removed key's index entry may outlive its reclaimed record;
+    // `exists` agrees with `get` all the same.
+    assert!(!db.exists(ks, &sample_key).unwrap());
+    assert!(db.exists(ks2, &sample_key).unwrap());
+    assert!(db.exists(ks, 1500_u32.to_be_bytes().as_ref()).unwrap());
 }
 
 #[test]
@@ -5160,8 +5165,9 @@ fn looked_up_position(db: &Arc<Db>, key: u64) -> crate::WalPosition {
 /// position, then runs `reclaim`, which copies the record, re-points the
 /// index and reclaims the file the lookups returned, and lets the reads go
 /// on. Each must find the record at its new position. (`exists` and the
-/// iterators take the same path, `Db::read_looked_up_value` /
-/// `read_looked_up_record`, without the fail point.)
+/// iterators take the same path, `Db::read_looked_up_value`,
+/// `looked_up_position_reachable` and `read_looked_up_record`, without the
+/// fail point.)
 fn reads_racing_reclamation_find_the_copy(
     db: &Arc<Db>,
     key: u64,
