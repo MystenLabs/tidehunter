@@ -193,6 +193,11 @@ impl WalWriter {
         self.wal_tracker.last_processed()
     }
 
+    /// See [`WalTracker::unlatched_last_processed`].
+    pub fn unlatched_last_processed(&self) -> LastProcessed {
+        self.wal_tracker.unlatched_last_processed()
+    }
+
     /// Acquires a latch that pins the externally observed `last_processed`
     /// position (see [`WalTrackerLatch`]). Blocks until every position below the
     /// latch's [`WalTrackerLatch::position`] (the received frontier captured

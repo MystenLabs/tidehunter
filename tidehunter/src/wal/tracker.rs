@@ -48,6 +48,8 @@ pub struct WalTracker {
     jh: Option<thread::JoinHandle<()>>,
     sender: Option<mpsc::Sender<WalTrackerMessage>>,
     last_processed: SharedLastProcessed,
+    /// The tracker's own `last_processed`, which latches do not cap.
+    unlatched_last_processed: SharedLastProcessed,
     mapper: Arc<WalMapper>,
     /// Test hook: latch requests handed to the tracker thread, counted right
     /// after each request is sent. Lets a test order a latch request ahead
@@ -98,6 +100,9 @@ struct WalTrackerThread {
     /// and by whoever else holds the shared handle.
     /// Capped by active latches; equals the internal value when no latch is held.
     last_processed: SharedLastProcessed,
+    /// The internal value, `state.last_processed`, read by
+    /// [`WalTracker::unlatched_last_processed`].
+    unlatched_last_processed: SharedLastProcessed,
     state: WalTrackerState,
     /// Active latches keyed by `(captured position, id)`. The first element
     /// gives the minimum latched position that caps the external value.
@@ -177,6 +182,8 @@ impl WalTracker {
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         shared.set(last_processed);
+        let unlatched = SharedLastProcessed::default();
+        unlatched.set(last_processed);
         let mapper = Arc::new(mapper);
         let label = layout.label.clone();
         let metric_external = metrics
@@ -192,6 +199,7 @@ impl WalTracker {
             receiver,
             state: WalTrackerState::new_empty(last_processed),
             last_processed: shared.clone(),
+            unlatched_last_processed: unlatched.clone(),
             latches: BTreeSet::new(),
             next_latch_id: 0,
             pending_requests: Vec::new(),
@@ -211,6 +219,7 @@ impl WalTracker {
             jh: Some(jh),
             sender: Some(sender),
             last_processed: shared,
+            unlatched_last_processed: unlatched,
             mapper,
             #[cfg(any(test, feature = "test-utils"))]
             latch_requests_sent: AtomicU64::new(0),
@@ -238,6 +247,13 @@ impl WalTracker {
 
     pub fn last_processed(&self) -> LastProcessed {
         self.last_processed.get()
+    }
+
+    /// The tracker's `last_processed` without the cap active latches put on
+    /// [`Self::last_processed`]: every position below it is in the in-memory
+    /// index.
+    pub fn unlatched_last_processed(&self) -> LastProcessed {
+        self.unlatched_last_processed.get()
     }
 
     /// Acquires a latch that pins the externally observed `last_processed`.
@@ -484,6 +500,7 @@ impl WalTrackerThread {
             .first()
             .map_or(internal, |(min_position, _)| internal.min(*min_position));
         self.last_processed.set(external);
+        self.unlatched_last_processed.set(internal);
         self.metric_external.set(external.as_u64() as i64);
         self.metric_internal.set(internal.as_u64() as i64);
         self.metric_active_latches.set(self.latches.len() as i64);

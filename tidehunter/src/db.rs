@@ -109,12 +109,13 @@ struct GenerationWals {
 /// Where a control-region store starts syncing each WAL, and the side-WAL
 /// watermarks last saved (see `Db::rebuild_control_region_from`).
 ///
-/// A store syncs a WAL from its `last_processed` at the previous store:
-/// every frame below it was written by then, and that store synced it.
-/// Frames at or above it may have been in flight, so the next store syncs
-/// the files from there on. 0 until the first store, which syncs every
-/// file: a frame written before the open may still be only in the page
-/// cache.
+/// A store syncs a WAL from its tracker's `last_processed` at the previous
+/// store, without the cap a checkpoint's latch puts on it
+/// (`unlatched_last_processed`): every frame below it was written by then,
+/// and that store synced it. Frames at or above it may have been in
+/// flight, so the next store syncs the files from there on. 0 until the
+/// first store, which syncs every file: a frame written before the open
+/// may still be only in the page cache.
 struct StoreSync {
     main_from: u64,
     index_from: u64,
@@ -2277,9 +2278,9 @@ impl Db {
         // or a promotion burst spans several files, and their background
         // msyncs carry no completion guarantee.
         let mut sync = self.store_sync.lock();
-        let index_from = self.index_writer.last_processed().as_u64();
+        let index_from = self.index_writer.unlatched_last_processed().as_u64();
         self.sync_wal_for_store(&self.indexes, sync.index_from)?;
-        let main_from = self.wal_writer.last_processed().as_u64();
+        let main_from = self.wal_writer.unlatched_last_processed().as_u64();
         self.sync_wal_for_store(&self.wal, sync.main_from)?;
         // After each side-WAL sync, persist the generation's durable
         // watermark — the side allocator's frontier, above every position
@@ -2292,7 +2293,7 @@ impl Db {
         let mut watermarks = Vec::with_capacity(self.generation_wals.len());
         for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
             let writer = &self.generation_writers[idx];
-            let side_from = writer.last_processed().as_u64();
+            let side_from = writer.unlatched_last_processed().as_u64();
             // Not above the start of a file the mapper has not created yet:
             // nothing the snapshot points at is in it, and a reopen then
             // finds every file holding an offset below the watermark.

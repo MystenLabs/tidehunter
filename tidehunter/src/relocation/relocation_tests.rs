@@ -5116,6 +5116,27 @@ fn test_store_syncs_the_wal_files_written_since_the_previous_store() {
          {side_synced} of {side_before}"
     );
     assert_eq!(durable_inode(), inode);
+
+    // A checkpoint caps the tracker's `last_processed`, but not where a store
+    // syncs from: once a store synced the files written under the
+    // checkpoint, the next one syncs only the file at the frontier.
+    let checkpoint = db.checkpoint();
+    let start_file = file_of(db.wal_writer.position());
+    while file_of(db.wal_writer.position()) < start_file + 3 {
+        db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        key += 1;
+    }
+    db.force_rebuild_control_region().unwrap();
+    let main_before = synced(&main);
+    db.force_rebuild_control_region().unwrap();
+    let main_synced = synced(&main) - main_before;
+    assert!(
+        main_synced <= 2,
+        "a store under a checkpoint must not sync the files written since the checkpoint \
+         again, synced {main_synced}"
+    );
+    drop(checkpoint);
     db.wait_for_background_threads_to_finish();
 }
 
