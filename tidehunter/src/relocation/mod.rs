@@ -1,5 +1,6 @@
 use crate::WalPosition;
 use crate::batch::RelocatedWriteBatch;
+use crate::cell::CellId;
 use crate::db::{Db, DbResult, WalEntry};
 use crate::flusher::RelocationFlush;
 use crate::key_shape::KeySpace;
@@ -95,6 +96,19 @@ struct SideWalLiveBytes {
     /// count runs lands at or above it.
     tail_files: Vec<WalFileId>,
     live: Vec<HashMap<WalFileId, u64>>,
+    /// The cells the count saw an entry pointing into a side WAL in, each
+    /// with the files of those entries as a mask per side WAL (see
+    /// [`file_bit`]). Copies land at or above `tail_files`, so after the
+    /// count no cell gains an entry in a file below it: reclaiming such
+    /// files needs only the cells whose mask has the bit of one of them.
+    cells: Vec<(KeySpace, CellId, Vec<u64>)>,
+    /// The masks of the cell being counted.
+    cell_files: Vec<u64>,
+}
+
+/// The bit of `file` in a [`SideWalLiveBytes::cells`] mask.
+fn file_bit(file: WalFileId) -> u64 {
+    1 << (file.number() % u64::BITS as u64)
 }
 
 impl SideWalLiveBytes {
@@ -111,13 +125,31 @@ impl SideWalLiveBytes {
             .map(|(wal, writer)| wal.layout().locate_file(writer.position()))
             .collect::<Vec<_>>();
         let live = vec![HashMap::new(); tail_files.len()];
-        Some(Self { tail_files, live })
+        let cell_files = vec![0; tail_files.len()];
+        Some(Self {
+            tail_files,
+            live,
+            cells: Vec::new(),
+            cell_files,
+        })
     }
 
-    /// Counts the record an index entry points at, if it is in a side WAL.
+    /// Counts the record an index entry of the cell being counted points
+    /// at, if it is in a side WAL.
     fn record(&mut self, db: &Db, position: WalPosition) {
         if let Some((idx, file, bytes)) = db.side_wal_location(position) {
             *self.live[idx].entry(file).or_default() += bytes;
+            self.cell_files[idx] |= file_bit(file);
+        }
+    }
+
+    /// Ends the count of `cell`, whose entries were passed to
+    /// [`Self::record`].
+    fn end_cell(&mut self, cell: &CellReference) {
+        if self.cell_files.iter().any(|mask| *mask != 0) {
+            let masks = std::mem::replace(&mut self.cell_files, vec![0; self.tail_files.len()]);
+            self.cells
+                .push((cell.keyspace, cell.cell_id.clone(), masks));
         }
     }
 }
@@ -499,7 +531,9 @@ impl RelocationDriver {
     /// one `relocation_stripe_bytes` of live records; copies those records
     /// to the tail of the same side WAL and re-points the index at the
     /// copies; and only then marks the files reclaimed, stores a control
-    /// region that lists them, and deletes them.
+    /// region that lists them, and deletes them. Only the cells the count
+    /// saw an entry in one of those files in are read again
+    /// (`SideWalLiveBytes::cells`).
     ///
     /// A record counts as live when the as-of view of its cell holds it,
     /// the view a held checkpoint reads, so a version a checkpoint still
@@ -561,16 +595,22 @@ impl RelocationDriver {
             // are in the views.
             let last_processed = db.wal_writer.last_processed();
             let batch_limit = db.config.relocation_batch_max_bytes();
-            let mut current_cell = CellReference::first(db, KeySpace::first());
-            while let Some(cell) = current_cell.take() {
-                current_cell = cell.next(db);
-                let context = db.ks_context(cell.keyspace);
-                if !context.has_promoted() {
+            let reclaimed_bits: Vec<u64> = reclaim
+                .iter()
+                .map(|files| files.iter().fold(0, |bits, file| bits | file_bit(*file)))
+                .collect();
+            for (keyspace, cell_id, cell_files) in &live.cells {
+                let points_into_reclaimed = cell_files
+                    .iter()
+                    .zip(&reclaimed_bits)
+                    .any(|(cell_bits, bits)| cell_bits & bits != 0);
+                if !points_into_reclaimed {
                     continue;
                 }
+                let context = db.ks_context(*keyspace);
                 let Some(mut index) = db.large_table.get_index_for_cell(
                     context,
-                    &cell.cell_id,
+                    cell_id,
                     db.as_ref(),
                     last_processed,
                 )?
@@ -593,8 +633,8 @@ impl RelocationDriver {
                     };
                     let batch = batches[idx].get_or_insert_with(|| {
                         RelocatedWriteBatch::of_side_wal_records(
-                            cell.keyspace,
-                            cell.cell_id.clone(),
+                            *keyspace,
+                            cell_id.clone(),
                             idx as u8 + 1,
                         )
                     });
@@ -730,6 +770,9 @@ impl RelocationDriver {
                         db.write_relocated_batch(full)?;
                     }
                 }
+            }
+            if let Some(side_wal_live) = &mut side_wal_live {
+                side_wal_live.end_cell(&cell);
             }
             // One relocation flush for both: a cell can hold records this pass
             // keeps in the main WAL and records it promotes.

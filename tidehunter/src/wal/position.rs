@@ -19,6 +19,11 @@ impl WalFileId {
     pub(crate) fn new_for_test(id: u64) -> Self {
         Self(id)
     }
+
+    /// The number in the file's name.
+    pub(crate) fn number(self) -> u64 {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
