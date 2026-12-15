@@ -556,10 +556,22 @@ impl Wal {
     /// since some position syncs from there: a frame can be in any file
     /// written since, not only in the newest one. Returns how many files it
     /// synced.
+    ///
+    /// Takes the files out of the current file set before it syncs them:
+    /// holding the set across the syncs would keep every file of it open,
+    /// and the unlinker of a file deleted meanwhile waits for its last
+    /// handle.
     pub fn fsync_from(&self, position: u64) -> io::Result<u64> {
         let first = self.layout.locate_file(position);
+        let files: Vec<Arc<File>> = self
+            .files
+            .load()
+            .files
+            .range(first..)
+            .map(|(_, file)| file.clone())
+            .collect();
         let mut synced = 0;
-        for (_, file) in self.files.load().files.range(first..) {
+        for file in files {
             file.sync_all()?;
             synced += 1;
         }
