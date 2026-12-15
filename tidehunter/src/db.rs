@@ -548,6 +548,8 @@ impl Db {
     /// the stored registry has promoting opens only with a side WAL (see
     /// `validate_key_shape_against_config`), so the value is raised to 2.
     /// A control region whose head cannot be read leaves the file's value.
+    /// Such a key space also opens only with WAL-based relocation, so an
+    /// index-based strategy from the file is replaced too.
     #[doc(hidden)] // Used by tools/tideconsole for loading database config
     pub fn load_config(path: &Path) -> DbResult<Config> {
         let config_file_path = Self::config_file_path(path);
@@ -577,8 +579,14 @@ impl Db {
                     .any(|ks| !ks.destroyed() && ks.promote_during_relocation())
             })
         };
-        if config.wal_generations < 2 && registry_promotes() {
-            config.wal_generations = 2;
+        if registry_promotes() {
+            config.wal_generations = config.wal_generations.max(2);
+            if matches!(
+                config.relocation_strategy,
+                RelocationStrategy::IndexBased(_)
+            ) {
+                config.relocation_strategy = RelocationStrategy::WalBased;
+            }
         }
         Ok(config)
     }
@@ -1490,13 +1498,12 @@ impl Db {
     /// First-cut policy: single-hop G0 → G1 promotion; multi-hop tiering
     /// comes later.
     ///
-    /// Only the WAL-based pass promotes. It stores a control region, which
-    /// fsyncs the side WAL and saves its watermark, before it reclaims the
-    /// files holding the originals. The index-based pass reclaims them
-    /// without one: a crash after that would leave a control region that
-    /// points at the reclaimed originals, and nothing replays a side WAL to
-    /// re-derive the copies. Deciding here, by the strategy of the running
-    /// pass, covers every way a pass is started.
+    /// Only the WAL-based pass promotes: side-WAL files are reclaimed only
+    /// at the end of a WAL-based pass, which counts the live bytes of each
+    /// of them while it reads every cell, so on a database relocating with
+    /// the index-based strategy a side WAL would only grow. Deciding here,
+    /// by the strategy of the running pass, covers every way a pass is
+    /// started.
     ///
     /// Which of the key space's records go there is the pass's decision
     /// (see `KeySpaceConfig::with_promote_after_passes`); the rest are

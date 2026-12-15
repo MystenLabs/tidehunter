@@ -3756,16 +3756,19 @@ fn test_registry_follows_the_declared_promotion_setting() {
     assert!(registry_promotes());
 }
 
-// config.yaml keeps the wal_generations a database was created with. Before
-// a control region with side-WAL state is stored, Db::load_config raises it
-// for a registry with a promoting key space, which opens only with a side
-// WAL, so a tool opening the database with the stored config and shape does
-// not fail.
+// config.yaml keeps the wal_generations and relocation strategy a database
+// was created with. Before a control region with side-WAL state is stored,
+// Db::load_config raises the former for a registry with a promoting key
+// space, which opens only with a side WAL and WAL-based relocation, and
+// replaces an index-based strategy, so a tool opening the database with the
+// stored config and shape does not fail.
 #[test]
 fn test_load_config_raises_wal_generations_for_a_promoting_registry() {
     let dir = tempdir::TempDir::new("test_load_config_promoting_registry").unwrap();
     let mut config = two_generation_config();
     config.wal_generations = 1;
+    // `config.yaml` keeps the strategy the database was created with.
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
     Db::open(
         dir.path(),
         plain_key_shape(),
@@ -3775,6 +3778,7 @@ fn test_load_config_raises_wal_generations_for_a_promoting_registry() {
     .unwrap()
     .wait_for_background_threads_to_finish();
     config.wal_generations = 2;
+    config.relocation_strategy = RelocationStrategy::WalBased;
     Db::open(
         dir.path(),
         promoting_key_shape(),
@@ -3790,6 +3794,10 @@ fn test_load_config_raises_wal_generations_for_a_promoting_registry() {
     );
     let loaded = Db::load_config(dir.path()).unwrap();
     assert_eq!(loaded.wal_generations, 2);
+    assert!(matches!(
+        loaded.relocation_strategy,
+        RelocationStrategy::WalBased
+    ));
     Db::open(
         dir.path(),
         Db::load_key_shape(dir.path()).unwrap(),
@@ -4245,12 +4253,11 @@ fn test_relocation_filter_allowed_next_to_key_space_with_promoted_records() {
     }
 }
 
-// An index-based pass reclaims main-WAL files without storing a control
-// region first, so it must not promote: a crash after it would leave a
-// control region pointing at the reclaimed originals of records whose only
-// copy sits in a side WAL nothing replays. Its copies stay in the main WAL,
-// also when the pass is started ad hoc on a database configured for the
-// WAL-based strategy with a promoting key space.
+// An index-based pass does not promote: only a WAL-based pass reclaims
+// side-WAL files. Its copies stay in the main WAL, also when the pass is
+// started ad hoc on a database configured for the WAL-based strategy with a
+// promoting key space, and the control region it stores before its GC is
+// one a reopen reads them through.
 #[test]
 fn test_index_based_pass_does_not_promote() {
     let dir = tempdir::TempDir::new("test_index_based_no_promotion").unwrap();
@@ -4282,8 +4289,6 @@ fn test_index_based_pass_does_not_promote() {
         );
         assert!(!db.ks_context(ks).has_promoted());
         assert_promoted_keys_readable(&db);
-        // The index-based pass stores no control region after its GC.
-        db.rebuild_control_region().unwrap();
         db.wait_for_background_threads_to_finish();
     }
     assert_eq!(stored_side_wals(dir.path()), None);
