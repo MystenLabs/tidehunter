@@ -2113,10 +2113,7 @@ impl Db {
     /// Returns `(key, value)` if the position holds a `WalEntry::Record`.
     /// Panics on a `CompressedBatch` frame (callers that may encounter one
     /// must go through `read_record_for_indexed_key` instead).
-    ///
-    /// todo multi-gen: only used by the generation_wal test today; the
-    /// relocator will call this once it actually reads from side WALs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn read_record(&self, position: WalPosition) -> DbResult<Option<(Bytes, Bytes)>> {
         let Some(entry) = self.read_value_entry(position)? else {
             return Ok(None);

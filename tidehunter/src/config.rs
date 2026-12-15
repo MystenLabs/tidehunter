@@ -171,10 +171,12 @@ pub struct Config {
     #[serde(default = "default_index_blob_cache_min_bytes")]
     pub index_blob_cache_min_bytes: usize,
     /// Total number of WAL generations (must be >= 1). Generation 0 is the
-    /// normal user-write WAL; generations 1..N are side WALs that relocation
-    /// will eventually promote surviving records into. With `wal_generations`
-    /// = 1 the database behaves exactly as before — no encoding bits are
-    /// stolen from WAL positions and no side WALs are opened.
+    /// main WAL, which every user write goes to; generations 1 to
+    /// `wal_generations - 1` are side WALs, each in its own `genNNNN`
+    /// directory. A WAL-based relocation pass promotes the surviving records
+    /// of a `promote_during_relocation` key space into generation 1. With
+    /// `wal_generations` = 1 no side WAL is opened and no WAL position
+    /// carries a generation.
     #[serde(default = "default_wal_generations")]
     pub wal_generations: u8,
 }
