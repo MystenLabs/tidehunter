@@ -32,6 +32,7 @@ use crate::wal::mapper::WalMaps;
 use crate::wal_allocator::WalAllocator;
 use files::WalFiles;
 use layout::WalLayout;
+pub(crate) use mapper::MIN_MAX_MAPS;
 use mapper::{INITIAL_MAPS_BUFFER, WalMapper};
 use position::{LastProcessed, MapId, WalPosition};
 use syncer::WalSyncer;
@@ -575,6 +576,12 @@ impl Wal {
     /// it is not a guarantee that every byte below it has been reclaimed.
     pub fn min_wal_position(&self) -> u64 {
         self.files.load().min_file_id().0 * self.layout.wal_file_size
+    }
+
+    /// How many fragments are mapped.
+    #[cfg(test)]
+    pub(crate) fn mapped_fragments(&self) -> usize {
+        self.maps.load().len()
     }
 
     /// How many times files of this WAL were deleted. It only grows, and it

@@ -28,7 +28,7 @@ use crate::state_snapshot;
 use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::{LastProcessed, WalFileId, WalPosition};
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
-use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
+use crate::wal::{MIN_MAX_MAPS, PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use parking_lot::Mutex;
@@ -751,6 +751,13 @@ impl Db {
             // the main WAL's gauges, flapping them between unrelated
             // address spaces.
             layout.label = format!("gen{g:04}");
+            // Only relocation writes to a side WAL, in bursts, and reads of
+            // the cold records it holds are whole-frame reads that go
+            // through `pread` unless the fragment's map was pre-faulted. The
+            // fragments the writer has finished are not worth keeping
+            // mapped, so a side WAL maps only the writer's fragment and its
+            // lookahead.
+            layout.max_maps = MIN_MAX_MAPS;
             let stored_watermark = side_wals.map_or(0, |side_wals| side_wals.watermark(g as u8));
             let stored_reclaimed: BTreeSet<WalFileId> = side_wals
                 .map(|side_wals| side_wals.reclaimed_files(g as u8).iter().copied().collect())

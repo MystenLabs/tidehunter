@@ -3643,6 +3643,11 @@ fn promote_keys(path: &Path, config: &Config) -> u64 {
         g1_end > config.wal_file_size,
         "the promoted records must span side-WAL files (G1 ends at {g1_end})"
     );
+    let mapped = db.generation_wals[0].mapped_fragments();
+    assert!(
+        mapped <= crate::wal::MIN_MAX_MAPS,
+        "a side WAL maps only its writer's fragment and lookahead, mapped {mapped}"
+    );
     drop(checkpoint);
     db.wait_for_background_threads_to_finish();
     g1_end
