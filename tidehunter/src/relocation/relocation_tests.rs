@@ -4438,7 +4438,11 @@ fn relocation_counter(counter: &crate::metrics::MetricIntCounterVec) -> u64 {
 #[test]
 fn test_promote_after_two_passes() {
     let dir = tempdir::TempDir::new("test_promote_after_two_passes").unwrap();
-    let config = Arc::new(two_generation_config());
+    // Batches are never full, so a stripe flushes each cell once at its end.
+    let config = Arc::new(Config {
+        relocation_batch_max_bytes: Some(usize::MAX),
+        ..two_generation_config()
+    });
     let key_shape = {
         let mut ksb = KeyShapeBuilder::new();
         ksb.add_key_space_config(
@@ -4500,7 +4504,24 @@ fn test_promote_after_two_passes() {
             db.insert(ks, i.to_be_bytes().to_vec(), rewritten_value())
                 .unwrap();
         }
+        let (latch, latch_guard) = Latch::new();
+        drop(latch_guard);
+        let relocation_flushes = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_relocation_flush_before_completion =
+            FailPoint::latch_counting(latch, relocation_flushes.clone());
+        let stripes_before = metrics.relocation_stripes.get();
         relocate_written_so_far(&db, 1);
+        let stripes = metrics.relocation_stripes.get() - stripes_before;
+        assert!(
+            relocation_flushes.load(Ordering::SeqCst) as u64 <= stripes,
+            "one relocation flush per stripe of the cell, for the copies it keeps in the main \
+             WAL and those it promotes together: {} flushes in {stripes} stripes",
+            relocation_flushes.load(Ordering::SeqCst)
+        );
         let promoted = relocation_counter(&metrics.relocation_promoted);
         assert!(promoted > 0, "the second pass must promote");
         assert_eq!(

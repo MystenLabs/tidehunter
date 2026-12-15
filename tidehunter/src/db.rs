@@ -1308,35 +1308,79 @@ impl Db {
     /// records, to the WAL generation the batch was created for, and
     /// re-points the cell's index at them.
     pub(crate) fn write_relocated_batch(&self, batch: RelocatedWriteBatch) -> DbResult<()> {
-        if batch.is_empty() {
+        self.write_relocated_batches([batch])
+    }
+
+    /// [`Self::write_relocated_batch`] for several batches of one cell and
+    /// one frontier, e.g. the copies a pass keeps in the main WAL and those it
+    /// promotes: each batch's copies go to its own WAL generation, and one
+    /// relocation flush re-points the cell at all of them.
+    pub(crate) fn write_relocated_batches(
+        &self,
+        batches: impl IntoIterator<Item = RelocatedWriteBatch>,
+    ) -> DbResult<()> {
+        let mut target: Option<(KeySpace, CellId)> = None;
+        let mut updates: Option<RelocationUpdates> = None;
+        let mut wrote_main_wal_copies = false;
+        for batch in batches {
+            if batch.is_empty() {
+                continue;
+            }
+            let RelocatedWriteBatch {
+                prepared_writes,
+                keys,
+                ks,
+                cell_id,
+                last_processed,
+                size_bytes,
+                target_generation,
+                sources,
+            } = batch;
+            match &target {
+                None => target = Some((ks, cell_id)),
+                Some(target) => assert!(
+                    *target == (ks, cell_id),
+                    "relocated batches written together must be of one cell"
+                ),
+            }
+            let context = self.ks_context(ks);
+            if target_generation != 0 {
+                // Before the first copy is written, let alone indexed: a
+                // control region that can point at a copy then records the
+                // key space as promoted (see `rebuild_control_region_from`).
+                context.mark_promoted();
+            }
+
+            let written_bytes = match sources {
+                None => &self.metrics.relocation_written_bytes,
+                Some(_) => &self.metrics.side_wal_compacted_bytes,
+            };
+            written_bytes.inc_by(size_bytes as u64);
+            let positions =
+                self.write_relocated_batch_into_wal(&prepared_writes, target_generation)?;
+            wrote_main_wal_copies |= target_generation == 0;
+            let updates = updates.get_or_insert_with(|| RelocationUpdates::new(last_processed));
+            assert_eq!(
+                updates.last_processed(),
+                last_processed,
+                "relocated batches written together must share their frontier"
+            );
+            let mut sources = sources.map(Vec::into_iter);
+            for (pos, key) in positions.into_iter().zip(keys.into_iter()) {
+                let reduced_key = context.ks_config.reduced_key_bytes(key);
+                match &mut sources {
+                    None => updates.add(reduced_key, pos),
+                    Some(sources) => {
+                        let source = sources.next().expect("one source position per copy");
+                        updates.add_exact(reduced_key, source, pos)
+                    }
+                }
+            }
+        }
+        let (Some((ks, cell_id)), Some(updates)) = (target, updates) else {
             return Ok(());
-        }
-
-        let RelocatedWriteBatch {
-            prepared_writes,
-            keys,
-            ks,
-            cell_id,
-            last_processed,
-            size_bytes,
-            target_generation,
-            sources,
-        } = batch;
-        let context = self.ks_context(ks);
-        if target_generation != 0 {
-            // Before the first copy is written, let alone indexed: a control
-            // region that can point at a copy then records the key space as
-            // promoted (see `rebuild_control_region_from`).
-            context.mark_promoted();
-        }
-
-        let written_bytes = match sources {
-            None => &self.metrics.relocation_written_bytes,
-            Some(_) => &self.metrics.side_wal_compacted_bytes,
         };
-        written_bytes.inc_by(size_bytes as u64);
-        let positions = self.write_relocated_batch_into_wal(&prepared_writes, target_generation)?;
-        if target_generation == 0 {
+        if wrote_main_wal_copies {
             // Index the copies only once every frame below them is applied.
             // The next control region rebuild persists the blob written
             // below, and a frame still being written when the process
@@ -1349,24 +1393,13 @@ impl Db {
             // cannot wait on itself.
             //
             // Copies promoted to a side WAL need no such wait: a side WAL is
-            // not replayed, and a control region store fsyncs every side WAL
-            // before it persists a position into one.
+            // not replayed, and a control region store syncs the side-WAL
+            // files written since the previous one before it persists a
+            // position into them.
             self.wal_writer.wait_processed();
         }
-        let mut updates = RelocationUpdates::new(last_processed);
-        let mut sources = sources.map(Vec::into_iter);
-        for (pos, key) in positions.into_iter().zip(keys.into_iter()) {
-            let reduced_key = context.ks_config.reduced_key_bytes(key);
-            match &mut sources {
-                None => updates.add(reduced_key, pos),
-                Some(sources) => {
-                    let source = sources.next().expect("one source position per copy");
-                    updates.add_exact(reduced_key, source, pos)
-                }
-            }
-        }
         let dropped = self.large_table.sync_flush_for_relocation(
-            context,
+            self.ks_context(ks),
             &cell_id,
             self,
             RelocationFlush::Updates(updates),

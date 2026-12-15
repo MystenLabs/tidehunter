@@ -605,9 +605,7 @@ impl RelocationDriver {
                         db.write_relocated_batch(full)?;
                     }
                 }
-                for batch in batches.into_iter().flatten() {
-                    db.write_relocated_batch(batch)?;
-                }
+                db.write_relocated_batches(batches.into_iter().flatten())?;
             }
         }
 
@@ -733,8 +731,9 @@ impl RelocationDriver {
                     }
                 }
             }
-            db.write_relocated_batch(main_batch)?;
-            db.write_relocated_batch(promoted_batch)?;
+            // One relocation flush for both: a cell can hold records this pass
+            // keeps in the main WAL and records it promotes.
+            db.write_relocated_batches([main_batch, promoted_batch])?;
         }
         Ok(())
     }
