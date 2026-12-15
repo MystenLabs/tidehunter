@@ -77,6 +77,11 @@ pub struct Config {
     /// run. A higher value keeps less dead data on disk and copies more;
     /// with 50, a file is rewritten once half of it is dead, and the side
     /// WAL holds at most twice its live data. 0 disables reclamation.
+    ///
+    /// At most 50: a frame never spans fragments, so a file whose records
+    /// are all live can hold frames in only a little over half its size, and
+    /// a higher threshold would pick such a file on every run, copying the
+    /// same live records again and again.
     #[serde(default = "default_side_wal_min_occupancy_pct")]
     pub side_wal_min_occupancy_pct: u8,
     /// Minimum live-byte occupancy (percent of `wal_file_size`) for an index WAL file to be
@@ -197,6 +202,9 @@ fn default_relocation_max_reclaim_pct() -> u8 {
 fn default_relocation_stripe_bytes() -> u64 {
     64 * 1024 * 1024 * 1024
 }
+
+/// See `Config::side_wal_min_occupancy_pct`.
+const MAX_SIDE_WAL_MIN_OCCUPANCY_PCT: u8 = 50;
 
 fn default_side_wal_min_occupancy_pct() -> u8 {
     50
@@ -340,8 +348,8 @@ impl Config {
     /// `Db::open` (catches struct-literal / deserialize bypasses).
     pub(crate) fn validate(&self) {
         assert!(
-            self.side_wal_min_occupancy_pct <= 100,
-            "side_wal_min_occupancy_pct is a percentage, given {}",
+            self.side_wal_min_occupancy_pct <= MAX_SIDE_WAL_MIN_OCCUPANCY_PCT,
+            "side_wal_min_occupancy_pct must be at most {MAX_SIDE_WAL_MIN_OCCUPANCY_PCT}, given {}",
             self.side_wal_min_occupancy_pct
         );
         if let Some(cache_bytes) = self.compressed_batch_cache_bytes {
@@ -568,6 +576,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "side_wal_min_occupancy_pct must be at most 50, given 51")]
+    fn test_side_wal_min_occupancy_pct_above_50_panics() {
+        let mut c = Config::small();
+        c.side_wal_min_occupancy_pct = 51;
+        c.validate();
     }
 
     #[test]

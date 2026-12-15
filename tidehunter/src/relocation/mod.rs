@@ -514,7 +514,7 @@ impl RelocationDriver {
     /// control region lists as reclaimed, which the next open deletes.
     fn reclaim_side_wal_files(&self, db: &Arc<Db>, live: SideWalLiveBytes) -> DbResult<()> {
         let wal_file_size = db.wal.wal_file_size();
-        let threshold = wal_file_size / 100 * db.config.side_wal_min_occupancy_pct as u64;
+        let threshold = wal_file_size * db.config.side_wal_min_occupancy_pct as u64 / 100;
         let budget = db.config.relocation_stripe_bytes;
         let mut reclaim: Vec<HashSet<WalFileId>> = vec![HashSet::new(); live.live.len()];
         let mut bytes_to_copy = 0u64;
