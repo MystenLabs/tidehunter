@@ -5186,6 +5186,75 @@ fn test_read_racing_side_wal_reclamation_finds_the_copy() {
     db.wait_for_background_threads_to_finish();
 }
 
+// Garbage collection skips a main-WAL file that a writeable map still covers
+// (after a reopen, the fragments replay mapped stay writeable), so it can
+// delete files above one it keeps. A read whose record was in such a deleted
+// file still looks the key up again and finds the copy.
+#[test]
+fn test_read_racing_relocation_gc_above_a_kept_file_finds_the_copy() {
+    let dir = tempdir::TempDir::new("test_read_racing_gc_above_kept_file").unwrap();
+    let config = relocation_test_config(false);
+    let frag = config.frag_size;
+    let wal_file_size = config.wal_file_size;
+    let mut next = 10_000u64;
+    {
+        let db = Db::open(
+            dir.path(),
+            plain_key_shape(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        while db.wal_writer.position() < frag + frag / 2 {
+            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+            next += 1;
+        }
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        plain_key_shape(),
+        config.clone(),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    while db.wal_writer.position() < wal_file_size + frag / 4 {
+        db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        next += 1;
+    }
+    let key = 7u64;
+    db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+        .unwrap();
+    while db.wal_writer.position() < 2 * wal_file_size + frag / 4 {
+        db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        next += 1;
+    }
+    db.force_rebuild_control_region().unwrap();
+    let original = looked_up_position(&db, key);
+    let layout = config.wal_layout(WalKind::Replay);
+    let original_file = layout.locate_file(original.offset());
+    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
+        relocate_written_so_far(&db, 0);
+        let files = db.wal.file_ids();
+        assert!(
+            files.contains(&crate::wal::position::WalFileId::new_for_test(0))
+                && !files.contains(&original_file),
+            "the run must delete {original_file:?} and keep file 0: {files:?}"
+        );
+    });
+    assert_ne!(looked_up_position(&db, key), original);
+    // A position whose file was deleted before the count was loaded is a
+    // stale entry: a read of it does not look the key up again.
+    let mut deletions = db.value_wal_deletions();
+    assert!(!db.should_look_up_again(&mut deletions, original));
+    db.wait_for_background_threads_to_finish();
+}
+
 // A state snapshot saves the control region but not the side WALs it points
 // into, so it is refused while a side WAL holds records.
 #[test]

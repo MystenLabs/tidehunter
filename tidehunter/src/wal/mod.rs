@@ -24,6 +24,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +46,9 @@ pub struct WalWriter {
 
 pub struct Wal {
     files: Arc<ArcSwap<WalFiles>>,
+    /// `WalFiles::deletions` of `files`, held here so a reader loads it
+    /// without loading the file map.
+    deletions: Arc<AtomicU64>,
     layout: WalLayout,
     maps: Arc<ArcSwap<WalMaps>>,
     metrics: Arc<Metrics>,
@@ -277,8 +281,10 @@ impl Wal {
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
         let files = WalFiles::new(base_path, &layout)?;
+        let deletions = files.load().deletions.clone();
         let wal = Wal {
             files,
+            deletions,
             layout,
             maps: Default::default(),
             metrics,
@@ -564,6 +570,15 @@ impl Wal {
     /// it is not a guarantee that every byte below it has been reclaimed.
     pub fn min_wal_position(&self) -> u64 {
         self.files.load().min_file_id().0 * self.layout.wal_file_size
+    }
+
+    /// How many times files of this WAL were deleted. It only grows, and it
+    /// grows before a deleted file stops being readable: a reader that loads
+    /// it before an index lookup and finds the looked-up position unreadable
+    /// afterwards can tell from an unchanged count that the file was gone
+    /// before the lookup.
+    pub(crate) fn deletions(&self) -> u64 {
+        self.deletions.load(Ordering::SeqCst)
     }
 
     /// Snapshot of currently-open WAL file ids, ordered ascending.

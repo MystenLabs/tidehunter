@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open WAL files keyed by `WalFileId`. The map may be sparse — the index WAL
 /// is GC'd by file id, so middle file ids can be missing after a snapshot
@@ -17,6 +18,10 @@ use std::sync::Arc;
 pub(crate) struct WalFiles {
     pub(crate) base_path: PathBuf,
     pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
+    /// How many times files were removed from the map, shared by every
+    /// version of it. Bumped before the version without them is published,
+    /// so a reader that finds a file gone also sees the bump.
+    pub(crate) deletions: Arc<AtomicU64>,
 }
 
 impl WalFiles {
@@ -49,6 +54,7 @@ impl WalFiles {
         Ok(Self {
             base_path: base_path.to_path_buf(),
             files,
+            deletions: Default::default(),
         })
     }
 
@@ -83,7 +89,9 @@ impl WalFiles {
 
     /// Returns a new `WalFiles` with the listed file ids removed, along with
     /// the `(WalFileId, Arc<File>)` pairs that were removed. Ids not present
-    /// in the map contribute no entry to the returned vec.
+    /// in the map contribute no entry to the returned vec. When any file is
+    /// removed, `deletions` is bumped here, before the caller publishes the
+    /// new map.
     pub(crate) fn without_files(
         &self,
         to_remove: &[WalFileId],
@@ -95,10 +103,14 @@ impl WalFiles {
                 removed.push((*id, file));
             }
         }
+        if !removed.is_empty() {
+            self.deletions.fetch_add(1, Ordering::SeqCst);
+        }
         (
             Self {
                 base_path: self.base_path.clone(),
                 files,
+                deletions: self.deletions.clone(),
             },
             removed,
         )
@@ -116,6 +128,7 @@ impl WalFiles {
         Self {
             base_path: self.base_path.clone(),
             files,
+            deletions: self.deletions.clone(),
         }
     }
 }

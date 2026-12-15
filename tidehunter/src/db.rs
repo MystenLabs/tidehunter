@@ -895,6 +895,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Get);
         let reduced_key = context.ks_config.reduce_key(k);
+        let deletions = self.value_wal_deletions();
         match self.large_table.get(context, reduced_key.as_ref(), self)? {
             GetResult::Value(full_key, value) => {
                 if context.ks_config.need_check_index_key() && full_key.as_ref() != k {
@@ -903,7 +904,7 @@ impl Db {
                 Ok(Some(value))
             }
             GetResult::WalPosition(w) => {
-                let value = self.read_looked_up_value(context, k, w, || {
+                let value = self.read_looked_up_value(context, k, deletions, w, || {
                     self.large_table.get(context, reduced_key.as_ref(), self)
                 })?;
                 let Some(value) = value else {
@@ -946,6 +947,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Exists);
         let reduced_key = context.ks_config.reduce_key(k);
+        let deletions = self.value_wal_deletions();
         match self.large_table.get(context, reduced_key.as_ref(), self)? {
             GetResult::Value(full_key, _) => {
                 Ok(!context.ks_config.need_check_index_key() || full_key.as_ref() == k)
@@ -955,7 +957,7 @@ impl Db {
                     // With key reduction an index hit may be a different key that
                     // reduces to the same index key, so read the record to compare.
                     Ok(self
-                        .read_looked_up_value(context, k, w, || {
+                        .read_looked_up_value(context, k, deletions, w, || {
                             self.large_table.get(context, reduced_key.as_ref(), self)
                         })?
                         .is_some())
@@ -1600,6 +1602,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::NextEntry);
         loop {
+            let deletions = self.value_wal_deletions();
             let Some(result) = self.large_table.next_entry(
                 context,
                 cell,
@@ -1616,10 +1619,13 @@ impl Db {
             let (key, value) = match result.value {
                 GetResult::Value(ref full_key, ref v) => (full_key.clone(), v.clone()),
                 GetResult::WalPosition(w) => {
-                    let record =
-                        self.read_looked_up_record(context, result.key.as_ref(), w, || {
-                            self.large_table.get(context, result.key.as_ref(), self)
-                        })?;
+                    let record = self.read_looked_up_record(
+                        context,
+                        result.key.as_ref(),
+                        deletions,
+                        w,
+                        || self.large_table.get(context, result.key.as_ref(), self),
+                    )?;
                     match record {
                         Some((k, v)) => {
                             self.large_table.update_lru(
@@ -1708,31 +1714,58 @@ impl Db {
         }
     }
 
-    /// Whether `position`, which an index lookup returned, is in a WAL file
-    /// that was reclaimed since: a main-WAL file below the WAL's floor, or a
-    /// side-WAL file a stored control region lists as reclaimed. Relocation
-    /// and side-WAL reclamation re-point the index at a copy before they
-    /// reclaim the file, so a new lookup of the key finds the copy.
-    fn position_reclaimed(&self, position: WalPosition) -> bool {
+    /// How many times files of the main WAL and the side WALs were deleted,
+    /// summed: it changes when any of them deletes a file. A reader loads it
+    /// before an index lookup and passes it to [`Self::read_looked_up_value`]
+    /// or [`Self::read_looked_up_record`].
+    pub(crate) fn value_wal_deletions(&self) -> u64 {
+        self.generation_wals
+            .iter()
+            .fold(self.wal.deletions(), |sum, wal| sum + wal.deletions())
+    }
+
+    /// Whether the record at `position`, which an index lookup returned, can
+    /// no longer be read because its WAL file was deleted.
+    fn position_unreachable(&self, position: WalPosition) -> bool {
         if position.offset() == WalPosition::INVALID.offset() {
             return false;
         }
-        match self.side_wal_location(position) {
-            Some((idx, file, _)) => self.generation_reclaimed[idx].lock().stored.contains(&file),
-            None => position.offset() < self.wal.min_wal_position(),
+        let (wal, target_position) = self.value_wal_for(position);
+        !wal.is_reachable(target_position)
+    }
+
+    /// Whether a read that found nothing at `position` should look its key
+    /// up again: a WAL file was deleted since `deletions_before` was loaded,
+    /// before the lookup that returned `position`, and `position` is in a
+    /// deleted file. Relocation, garbage collection and side-WAL reclamation
+    /// re-point the index at a copy before they delete a file, so a new
+    /// lookup finds the copy. An entry whose file was gone before the lookup
+    /// is stale, and looking it up again would return it again.
+    pub(crate) fn should_look_up_again(
+        &self,
+        deletions_before: &mut u64,
+        position: WalPosition,
+    ) -> bool {
+        let deletions = self.value_wal_deletions();
+        if deletions == *deletions_before || !self.position_unreachable(position) {
+            return false;
         }
+        *deletions_before = deletions;
+        true
     }
 
     /// Reads the value of `k` at `position`, which `lookup`, an index lookup
-    /// of `k`, returned. The lookup drops the row lock before the read, so
-    /// the file holding `position` can be reclaimed in between, the record
-    /// copied and re-pointed first: when the read finds the record gone and
-    /// its file reclaimed, `lookup` runs again and the position it returns is
+    /// of `k`, returned; `deletions_before` is [`Self::value_wal_deletions`]
+    /// loaded before that lookup. The lookup drops the row lock before the
+    /// read, so the file holding `position` can be deleted in between, the
+    /// record copied and re-pointed first: when the read finds the record
+    /// gone that way, `lookup` runs again and the position it returns is
     /// read, until it returns one already read.
     pub(crate) fn read_looked_up_value(
         &self,
         context: &KsContext,
         k: &[u8],
+        mut deletions_before: u64,
         mut position: WalPosition,
         mut lookup: impl FnMut() -> DbResult<GetResult>,
     ) -> DbResult<Option<Bytes>> {
@@ -1741,7 +1774,7 @@ impl Db {
             if let Some(value) = self.read_record_check_key(context, k, position)? {
                 return Ok(Some(value));
             }
-            if !self.position_reclaimed(position) {
+            if !self.should_look_up_again(&mut deletions_before, position) {
                 return Ok(None);
             }
             match lookup()? {
@@ -1758,11 +1791,12 @@ impl Db {
 
     /// Iterator counterpart of [`Self::read_looked_up_value`]: reads the
     /// record `indexed_key` points at, looking the key up again when its
-    /// file was reclaimed after `lookup` returned `position`.
+    /// file was deleted after `lookup` returned `position`.
     pub(crate) fn read_looked_up_record(
         &self,
         context: &KsContext,
         indexed_key: &[u8],
+        mut deletions_before: u64,
         mut position: WalPosition,
         mut lookup: impl FnMut() -> DbResult<GetResult>,
     ) -> DbResult<Option<(Bytes, Bytes)>> {
@@ -1772,7 +1806,7 @@ impl Db {
             {
                 return Ok(Some(record));
             }
-            if !self.position_reclaimed(position) {
+            if !self.should_look_up_again(&mut deletions_before, position) {
                 return Ok(None);
             }
             match lookup()? {
