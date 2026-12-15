@@ -5025,3 +5025,142 @@ fn test_store_syncs_the_wal_files_written_since_the_previous_store() {
     assert_eq!(durable_inode(), inode);
     db.wait_for_background_threads_to_finish();
 }
+
+/// The position an index lookup of `key` in `k` returns.
+fn looked_up_position(db: &Arc<Db>, key: u64) -> crate::WalPosition {
+    let context = db.ks_context(db.ks("k"));
+    match db
+        .large_table
+        .get(context, &key.to_be_bytes(), db.as_ref())
+        .unwrap()
+    {
+        crate::large_table::GetResult::WalPosition(position) => position,
+        _ => panic!("key {key} must be indexed at a WAL position"),
+    }
+}
+
+/// Runs `get(key)` and a checkpoint `get(key)` on other threads, each parked
+/// on `fp_get_before_value_read` after its index lookup returned the record's
+/// position, then runs `reclaim`, which copies the record, re-points the
+/// index and reclaims the file the lookups returned, and lets the reads go
+/// on. Each must find the record at its new position. (`exists` and the
+/// iterators take the same path, `Db::read_looked_up_value` /
+/// `read_looked_up_record`, without the fail point.)
+fn reads_racing_reclamation_find_the_copy(
+    db: &Arc<Db>,
+    key: u64,
+    value: Vec<u8>,
+    reclaim: impl FnOnce(),
+) {
+    let ks = db.ks("k");
+    let (latch, latch_guard) = Latch::new();
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    db.large_table.fp.0.write().fp_get_before_value_read =
+        FailPoint::latch_counting(latch, arrivals.clone());
+    let get = {
+        let db = db.clone();
+        thread::spawn(move || db.get(ks, &key.to_be_bytes()).unwrap())
+    };
+    let checkpoint_get = {
+        let checkpoint = db.checkpoint();
+        thread::spawn(move || checkpoint.get(ks, &key.to_be_bytes()).unwrap())
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while arrivals.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the reads did not reach the fail point"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    reclaim();
+    drop(latch_guard);
+    let value: Bytes = value.into();
+    assert_eq!(get.join().unwrap(), Some(value.clone()), "get");
+    assert_eq!(
+        checkpoint_get.join().unwrap(),
+        Some(value),
+        "checkpoint get"
+    );
+}
+
+// A read whose index lookup returned a main-WAL record that relocation then
+// copied, re-pointed and garbage-collected the file of reads the copy rather
+// than reporting the key as missing.
+#[test]
+fn test_read_racing_relocation_gc_finds_the_copy() {
+    let dir = tempdir::TempDir::new("test_read_racing_relocation_gc").unwrap();
+    let config = relocation_test_config(false);
+    let db = Db::open(
+        dir.path(),
+        plain_key_shape(),
+        config.clone(),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    let key = 7u64;
+    db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+        .unwrap();
+    for i in 0..600u64 {
+        db.insert(ks, (10_000 + i).to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    db.force_rebuild_control_region().unwrap();
+    let original = looked_up_position(&db, key);
+    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
+        relocate_written_so_far(&db, 0);
+        assert!(
+            db.wal.min_wal_position() > original.offset(),
+            "the run must have reclaimed the file of the original"
+        );
+    });
+    assert_ne!(looked_up_position(&db, key), original);
+    db.wait_for_background_threads_to_finish();
+}
+
+// The same for a promoted record that side-WAL reclamation copied out of a
+// mostly dead file, re-pointed and deleted the file of.
+#[test]
+fn test_read_racing_side_wal_reclamation_finds_the_copy() {
+    let dir = tempdir::TempDir::new("test_read_racing_side_wal_reclamation").unwrap();
+    let config = two_generation_config();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    relocate_written_so_far(&db, 0);
+    rewrite_most_promoted_keys(&db);
+    // A surviving key in the first side-WAL file, which the run reclaims.
+    let key = PROMOTED_KEYS
+        .filter(|key| survives_rewrite(*key))
+        .find(|key| {
+            db.side_wal_location(looked_up_position(&db, *key))
+                .is_some_and(|(_, file, _)| {
+                    file == crate::wal::position::WalFileId::new_for_test(0)
+                })
+        })
+        .expect("a surviving key in the first side-WAL file");
+    let original = looked_up_position(&db, key);
+    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
+        relocate_written_so_far(&db, 1);
+        let reclaimed = reclaimed_g1_files(dir.path(), &config);
+        let layout = config.wal_layout(WalKind::Replay);
+        let first = layout.wal_file_name(
+            &dir.path().join("gen0001"),
+            crate::wal::position::WalFileId::new_for_test(0),
+        );
+        assert!(reclaimed.contains(&first), "the run must reclaim {first:?}");
+        wait_until_unlinked(&reclaimed);
+    });
+    assert_ne!(looked_up_position(&db, key), original);
+    db.wait_for_background_threads_to_finish();
+}

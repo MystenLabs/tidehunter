@@ -3395,6 +3395,9 @@ pub(crate) struct LargeTableFailPointsInner {
     /// the files it reclaims, before it stores the control region that
     /// lists them as reclaimed.
     pub fp_side_wal_reclaim_before_store: crate::failpoints::FailPoint,
+    /// Hit by a read between the index lookup that returned a WAL position
+    /// and the read of the record there.
+    pub fp_get_before_value_read: crate::failpoints::FailPoint,
 }
 
 #[cfg(not(test))]
@@ -3419,6 +3422,8 @@ impl LargeTableFailPoints {
     pub fn fp_rebuild_after_relocation_wait(&self) {}
 
     pub fn fp_side_wal_reclaim_before_store(&self) {}
+
+    pub fn fp_get_before_value_read(&self) {}
 }
 
 #[cfg(test)]
@@ -3464,6 +3469,10 @@ impl LargeTableFailPoints {
 
     pub fn fp_side_wal_reclaim_before_store(&self) {
         self.0.read().fp_side_wal_reclaim_before_store.fp();
+    }
+
+    pub fn fp_get_before_value_read(&self) {
+        self.0.read().fp_get_before_value_read.fp();
     }
 }
 

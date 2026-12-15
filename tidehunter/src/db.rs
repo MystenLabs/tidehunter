@@ -903,7 +903,9 @@ impl Db {
                 Ok(Some(value))
             }
             GetResult::WalPosition(w) => {
-                let value = self.read_record_check_key(context, k, w)?;
+                let value = self.read_looked_up_value(context, k, w, || {
+                    self.large_table.get(context, reduced_key.as_ref(), self)
+                })?;
                 let Some(value) = value else {
                     return Ok(None);
                 };
@@ -952,7 +954,11 @@ impl Db {
                 if context.ks_config.need_check_index_key() {
                     // With key reduction an index hit may be a different key that
                     // reduces to the same index key, so read the record to compare.
-                    Ok(self.read_record_check_key(context, k, w)?.is_some())
+                    Ok(self
+                        .read_looked_up_value(context, k, w, || {
+                            self.large_table.get(context, reduced_key.as_ref(), self)
+                        })?
+                        .is_some())
                 } else {
                     Ok(true)
                 }
@@ -1577,7 +1583,11 @@ impl Db {
             let (key, value) = match result.value {
                 GetResult::Value(ref full_key, ref v) => (full_key.clone(), v.clone()),
                 GetResult::WalPosition(w) => {
-                    match self.read_record_for_indexed_key(context, w, result.key.as_ref())? {
+                    let record =
+                        self.read_looked_up_record(context, result.key.as_ref(), w, || {
+                            self.large_table.get(context, result.key.as_ref(), self)
+                        })?;
+                    match record {
                         Some((k, v)) => {
                             self.large_table.update_lru(
                                 context,
@@ -1662,6 +1672,81 @@ impl Db {
         };
         for position in dropped {
             cache.remove(*position);
+        }
+    }
+
+    /// Whether `position`, which an index lookup returned, is in a WAL file
+    /// that was reclaimed since: a main-WAL file below the WAL's floor, or a
+    /// side-WAL file a stored control region lists as reclaimed. Relocation
+    /// and side-WAL reclamation re-point the index at a copy before they
+    /// reclaim the file, so a new lookup of the key finds the copy.
+    fn position_reclaimed(&self, position: WalPosition) -> bool {
+        if position.offset() == WalPosition::INVALID.offset() {
+            return false;
+        }
+        match self.side_wal_location(position) {
+            Some((idx, file, _)) => self.generation_reclaimed[idx].lock().stored.contains(&file),
+            None => position.offset() < self.wal.min_wal_position(),
+        }
+    }
+
+    /// Reads the value of `k` at `position`, which `lookup`, an index lookup
+    /// of `k`, returned. The lookup drops the row lock before the read, so
+    /// the file holding `position` can be reclaimed in between, the record
+    /// copied and re-pointed first: when the read finds the record gone and
+    /// its file reclaimed, `lookup` runs again and the position it returns is
+    /// read, until it returns one already read.
+    pub(crate) fn read_looked_up_value(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<Option<Bytes>> {
+        self.large_table.fp.fp_get_before_value_read();
+        loop {
+            if let Some(value) = self.read_record_check_key(context, k, position)? {
+                return Ok(Some(value));
+            }
+            if !self.position_reclaimed(position) {
+                return Ok(None);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(full_key, value) => {
+                    let matches =
+                        !context.ks_config.need_check_index_key() || full_key.as_ref() == k;
+                    return Ok(matches.then_some(value));
+                }
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(None),
+            }
+        }
+    }
+
+    /// Iterator counterpart of [`Self::read_looked_up_value`]: reads the
+    /// record `indexed_key` points at, looking the key up again when its
+    /// file was reclaimed after `lookup` returned `position`.
+    pub(crate) fn read_looked_up_record(
+        &self,
+        context: &KsContext,
+        indexed_key: &[u8],
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<Option<(Bytes, Bytes)>> {
+        loop {
+            if let Some(record) =
+                self.read_record_for_indexed_key(context, position, indexed_key)?
+            {
+                return Ok(Some(record));
+            }
+            if !self.position_reclaimed(position) {
+                return Ok(None);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(full_key, value) => return Ok(Some((full_key, value))),
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(None),
+            }
         }
     }
 
