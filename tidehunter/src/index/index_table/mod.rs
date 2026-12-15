@@ -2090,8 +2090,11 @@ impl IndexWalPosition {
     }
 
     /// Constructs an IndexWalPosition from a WAL position read off disk.
-    /// `WalPosition::INVALID` is the on-disk marker for a tombstone; any other
-    /// position is treated as a clean entry.
+    /// `WalPosition::INVALID` is the on-disk marker for a tombstone, and any
+    /// position at its offset (`u64::MAX`) is one too: blobs written by
+    /// builds between `de06024` and `1866101` store tombstones with other
+    /// lengths (see `flat::decode_entry`). Any other position is treated as a
+    /// clean entry.
     ///
     /// For a tombstone the concrete `len` is semantically meaningless (there
     /// is no WAL frame) — `into_wal_position()` collapses the `Removed` arm
@@ -2101,7 +2104,7 @@ impl IndexWalPosition {
     /// (see `encode_kind_in_len` — it requires `len < 2^30`; the on-disk
     /// tombstone sentinel uses `len = u32::MAX`, which would violate that).
     fn from_disk(w: WalPosition) -> Self {
-        if w == WalPosition::INVALID {
+        if w.offset() == WalPosition::INVALID.offset() {
             Self {
                 offset: w.offset(),
                 len: 0,
@@ -2117,9 +2120,9 @@ impl IndexWalPosition {
     ///
     /// No record lives at the tombstone sentinel offset (`u64::MAX`), so an
     /// entry there of any kind or length is a tombstone too and also returns
-    /// `INVALID`. Variable-length blobs written by builds between `de06024`
-    /// and `1866101` hold tombstones that way, as Clean entries of length 0 or
-    /// `0x3FFF_FFFF`, and rewrites carry such entries over.
+    /// `INVALID`. Decoding already turns such entries from blobs into
+    /// Removed ones (`flat::decode_entry`, `from_disk`); this covers one
+    /// inserted into the overlay from such a position.
     fn into_wal_position(self) -> WalPosition {
         match self.kind {
             IndexEntryKind::Removed => WalPosition::INVALID,

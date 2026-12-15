@@ -744,11 +744,11 @@ impl IndexFlusherThread {
             // Untouched shards keep their blobs until a later rewrite touches
             // them.
             Self::process_l1_blob(loader, ctx, &mut shard_table);
-            if shard_table.is_empty() {
+            let entries: Vec<(Bytes, WalPosition)> = shard_table.iter().collect();
+            if entries.is_empty() {
                 // All entries in this shard's range were tombstoned out.
                 continue;
             }
-            let entries: Vec<(Bytes, WalPosition)> = shard_table.iter().collect();
             let serialized = ctx
                 .ks_config
                 .index_format()
@@ -1408,6 +1408,89 @@ mod tests {
         let b_keys = shard_entries(&loader, new_b.position);
         assert_eq!(b_keys.first(), Some(&100));
         assert_eq!(b_keys.last(), Some(&200));
+    }
+
+    /// Serializes `table` with the key space's index format, rewrites the
+    /// length word of every tombstone (offset `u64::MAX`) to `len_word`, and
+    /// deserializes the result: a blob as builds between `de06024` and
+    /// `1866101` wrote tombstones.
+    fn with_sentinel_offset_tombstones(
+        ks: &crate::key_shape::KeySpaceDesc,
+        table: &IndexTable,
+        len_word: u32,
+    ) -> IndexTable {
+        let mut bytes = ks.index_format().serialize_index(table, ks).to_vec();
+        let mut found = 0;
+        let mut i = 0;
+        while i + WalPosition::LENGTH <= bytes.len() {
+            if bytes[i..i + 8] == u64::MAX.to_be_bytes() {
+                bytes[i + 8..i + WalPosition::LENGTH].copy_from_slice(&len_word.to_be_bytes());
+                found += 1;
+                i += WalPosition::LENGTH;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(found > 0, "the blob holds a tombstone");
+        ks.index_format().deserialize_index(ks, Bytes::from(bytes))
+    }
+
+    /// A shard left holding only sentinel-offset tombstones after its real
+    /// keys are deleted is dropped, like a shard whose keys are all gone.
+    #[test]
+    fn case_b_shard_with_only_sentinel_offset_tombstones_left_is_dropped() {
+        for len_word in [0, 0x3FFF_FFFF] {
+            let ctx = make_ctx(true, 1024 * 1024);
+            let loader = RecordingLoader::new();
+            let (current_levels, positions) = seed_sharded_cell(&loader, &[(1, 4), (100, 200)]);
+            let mut shard_a = build_table(3);
+            shard_a.remove(
+                Bytes::from(4u64.to_be_bytes().to_vec()),
+                WalPosition::test_value(4),
+            );
+            let shard_a = with_sentinel_offset_tombstones(&ctx.ks_config, &shard_a, len_word);
+            loader.seed(positions[0], shard_a);
+
+            let mut dirty_entries: Vec<(u64, Option<u64>)> = vec![(1, None), (2, None), (3, None)];
+            for k in 101..=163u64 {
+                dirty_entries.push((k, Some(k + 50_000)));
+            }
+            let cmd = flush_command(ctx.id(), build_dirty(&dirty_entries), current_levels);
+            let (_orig, new_levels) =
+                IndexFlusherThread::handle_command(&loader, &cmd, &ctx, RelocationFlush::None)
+                    .unwrap();
+            assert!(new_levels.is_sharded(), "{len_word:#x}");
+            assert_eq!(new_levels.shards().len(), 1, "{len_word:#x}");
+            assert!(new_levels.shards().contains_key(&shard_key(100)));
+        }
+    }
+
+    /// A user compactor never sees a sentinel-offset tombstone, so it
+    /// cannot drop it and bring back the value it shadows in a deeper level.
+    #[test]
+    fn compactor_keeps_sentinel_offset_tombstones() {
+        let ctx = make_ctx(false, 1024 * 1024);
+        for len_word in [0, 0x3FFF_FFFF] {
+            let mut table = build_table(2);
+            table.remove(
+                Bytes::from(3u64.to_be_bytes().to_vec()),
+                WalPosition::test_value(3),
+            );
+            let mut table = with_sentinel_offset_tombstones(&ctx.ks_config, &table, len_word);
+            let mut shown: Vec<Bytes> = Vec::new();
+            table.compact_with(|keys| {
+                shown.extend(keys.cloned());
+                HashSet::new()
+            });
+            assert_eq!(shown.len(), 2, "{len_word:#x}");
+            assert_eq!(
+                table.get(&3u64.to_be_bytes()),
+                Some(WalPosition::INVALID),
+                "{len_word:#x}"
+            );
+            table.clean_self();
+            assert!(table.is_empty(), "{len_word:#x}");
+        }
     }
 
     #[test]

@@ -64,6 +64,26 @@ pub(super) fn decode_kind_from_len(encoded: u32) -> (u32, IndexEntryKind) {
     )
 }
 
+/// Decode a flat entry's position from its offset and `encoded_len`. No
+/// record lives at the tombstone sentinel offset (`u64::MAX`), so an entry
+/// there decodes as a tombstone whatever kind and length it carries:
+/// blobs written by builds between `de06024` and `1866101` store tombstones
+/// as Clean entries of length 0 or `0x3FFF_FFFF`, and rewrites carry them
+/// over. Every reader of the entry, `is_removed` included, then sees one
+/// tombstone.
+#[inline]
+fn decode_entry(offset: u64, encoded: u32) -> IndexWalPosition {
+    if offset == WalPosition::INVALID.offset() {
+        return IndexWalPosition {
+            offset,
+            len: 0,
+            kind: IndexEntryKind::Removed,
+        };
+    }
+    let (len, kind) = decode_kind_from_len(encoded);
+    IndexWalPosition { offset, len, kind }
+}
+
 /// Parse a `(key_slice, IndexWalPosition)` from the var-len entries section at `byte_offset`.
 /// Layout: [key_len: u16][key][wal_offset: u64][encoded_len: u32]
 fn var_flat_parse_entry(entries_section: &[u8], byte_offset: usize) -> (&[u8], IndexWalPosition) {
@@ -84,15 +104,7 @@ fn var_flat_parse_entry(entries_section: &[u8], byte_offset: usize) -> (&[u8], I
             .try_into()
             .unwrap(),
     );
-    let (wal_len, kind) = decode_kind_from_len(encoded);
-    (
-        key,
-        IndexWalPosition {
-            offset: wal_offset,
-            len: wal_len,
-            kind,
-        },
-    )
+    (key, decode_entry(wal_offset, encoded))
 }
 
 // ---------------------------------------------------------------------------
@@ -134,15 +146,7 @@ pub(super) fn flat_entry_at(
                 u64::from_be_bytes(flat[start + ks..start + ks + 8].try_into().unwrap());
             let encoded =
                 u32::from_be_bytes(flat[start + ks + 8..start + elem_size].try_into().unwrap());
-            let (len, kind) = decode_kind_from_len(encoded);
-            (
-                key,
-                IndexWalPosition {
-                    offset: wal_offset,
-                    len,
-                    kind,
-                },
-            )
+            (key, decode_entry(wal_offset, encoded))
         }
     }
 }
@@ -365,16 +369,8 @@ impl<'a> Iterator for FlatIter<'a> {
                         .try_into()
                         .unwrap(),
                 );
-                let (len, kind) = decode_kind_from_len(encoded);
                 *index += 1;
-                Some((
-                    key,
-                    IndexWalPosition {
-                        offset: wal_offset,
-                        len,
-                        kind,
-                    },
-                ))
+                Some((key, decode_entry(wal_offset, encoded)))
             }
         }
     }
